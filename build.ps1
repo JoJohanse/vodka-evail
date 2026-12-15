@@ -51,6 +51,12 @@ $out = Join-Path $here 'out'
 $patch = Join-Path $here "vodka\vodka-$VodkaTag-evail.patch"
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
+# SHA256 by .NET (Get-FileHash and Compress-Archive are missing when Windows PowerShell is started
+# from PowerShell 7, which hands it its own module path).
+function Get-Sha256([string]$file) {
+    $sha = [Security.Cryptography.SHA256]::Create(); $s = [IO.File]::OpenRead($file)
+    try { -join ($sha.ComputeHash($s) | ForEach-Object { $_.ToString('x2') }) } finally { $s.Dispose(); $sha.Dispose() }
+}
 # Rust writes source paths into the programs (panic messages): these flags put short names in place
 # of your user folder, Cargo's folder and this folder, so a vodka.exe you share does not name your user folder.
 # The last match wins, so the most specific comes last.
@@ -212,13 +218,14 @@ Source, build script and licence (GPL-3.0-or-later): https://github.com/evaildev
 Not affiliated with Rockstar Games or Take-Two Interactive.
 "@
     [IO.File]::WriteAllText((Join-Path $dir 'INSTALL.txt'), ($txt.Replace("`r`n", "`n").Replace("`n", "`r`n")))
-    $sums = Get-ChildItem $dir -File | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
+    $sums = Get-ChildItem $dir -File | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-Sha256 $_.FullName), $_.Name }
     [IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS.txt'), (($sums -join "`r`n") + "`r`n"))
     $zip = "$dir.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
-    Compress-Archive -Path $dir -DestinationPath $zip
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($dir, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
     Step 'Done'
-    "$zip is ready, with SHA256 $((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())."
+    "$zip is ready, with SHA256 $(Get-Sha256 $zip)."
     return
 }
 
