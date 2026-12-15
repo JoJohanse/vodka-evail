@@ -11,6 +11,10 @@ Builds vodka with Evail Speedometer from source, and makes evail.bin from your o
 
 Results: out\vodka.exe and out\evail.bin.
 
+With -Release it makes the ready-made download instead, and needs no game file:
+out\evail-speedometer-<Version>-vodka-<tag>.zip with vodka.exe, evail-pack.exe and
+make-evail-bin.cmd, but no evail.bin (each player makes their own from their own game file).
+
 Needs: Git, Rust (rustup, stable toolchain, target x86_64-pc-windows-msvc) and the Visual Studio
 Build Tools with the C++ workload. About 15 GB of free disk and 10-30 minutes.
 
@@ -20,12 +24,23 @@ Your game_scarlett_master.exe (build 1.0.2.1).
 .PARAMETER VodkaTag
 The vodka version to build. Only the tag the patch is named after is known to work.
 
+.PARAMETER Release
+Make the ready-made download (the zip on the Releases page) instead of evail.bin.
+
+.PARAMETER Version
+The speedometer version written into the download's name and text.
+
 .EXAMPLE
 .\build.ps1 -Game "D:\GTA VI\game_scarlett_master.exe"
+
+.EXAMPLE
+.\build.ps1 -Release -Version v1.1.0
 #>
 param(
-    [Parameter(Mandatory = $true)][string]$Game,
-    [string]$VodkaTag = 'v0.7.5'
+    [string]$Game,
+    [string]$VodkaTag = 'v0.7.5',
+    [switch]$Release,
+    [string]$Version = 'v1.1.0'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -41,7 +56,10 @@ function Run([string]$what, [scriptblock]$cmd) {
     if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" }
 }
 
-if (-not (Test-Path -LiteralPath $Game -PathType Leaf)) { throw "Game file not found: $Game" }
+if (-not $Release) {
+    if (-not $Game) { throw 'Name your game file: .\build.ps1 -Game "D:\path\to\game_scarlett_master.exe"' }
+    if (-not (Test-Path -LiteralPath $Game -PathType Leaf)) { throw "Game file not found: $Game" }
+}
 if (-not (Test-Path -LiteralPath $patch)) { throw "No patch for vodka $VodkaTag in vodka\" }
 foreach ($tool in 'git', 'cargo', 'rustup') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is not installed (see README.md)" }
@@ -87,8 +105,82 @@ Push-Location (Join-Path $here 'evail\crates\evail-pack')
 try { Run 'cargo build (evail-pack)' { cargo build --release } } finally { Pop-Location }
 Remove-Item env:ZROX_DEFAULT_MOD, env:ZROX_DEFAULT_CONFIG
 
-Step 'Packing evail.bin from your game file'
 $pack = Join-Path $here 'evail\crates\evail-pack\target\release\evail-pack.exe'
+if ($Release) {
+    Step 'Making the download (no evail.bin in it: each player makes their own)'
+    $name = "evail-speedometer-$Version-vodka-$VodkaTag"
+    $dir = Join-Path $out $name
+    if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+    New-Item -ItemType Directory $dir | Out-Null
+    Copy-Item (Join-Path $out 'vodka.exe') $dir
+    Copy-Item $pack $dir
+    Copy-Item (Join-Path $here 'LICENSE') (Join-Path $dir 'LICENSE.txt')
+    $cmd = @'
+@echo off
+setlocal
+rem Makes evail.bin from YOUR OWN game file: drag game_scarlett_master.exe onto this file,
+rem or start it and paste the path. evail.bin is written next to this file.
+set "GAME=%~1"
+if not defined GAME set /p "GAME=Path to your game_scarlett_master.exe: "
+if not defined GAME goto nogame
+set "GAME=%GAME:"=%"
+if not exist "%GAME%" goto notfound
+"%~dp0evail-pack.exe" "%GAME%" "%~dp0evail.bin"
+if errorlevel 1 goto failed
+echo.
+echo Done: evail.bin is next to this file. Copy it and vodka.exe into your vodka folder (see INSTALL.txt).
+pause
+exit /b 0
+:nogame
+echo No game file given.
+pause
+exit /b 1
+:notfound
+echo Not found: "%GAME%"
+pause
+exit /b 1
+:failed
+echo.
+echo Failed: see the message above.
+pause
+exit /b 1
+'@
+    [IO.File]::WriteAllText((Join-Path $dir 'make-evail-bin.cmd'), ($cmd.Replace("`r`n", "`n").Replace("`n", "`r`n")))
+    $txt = @"
+Evail Speedometer $Version for vodka $VodkaTag
+A speedometer for each kind of vehicle, a key panel and a small F4 menu.
+
+INSTALL
+1. Install vodka $VodkaTag (https://github.com/skuza-oss/vodka/releases) and check that the game runs.
+2. Drag your own game_scarlett_master.exe (build 1.0.2.1) onto make-evail-bin.cmd.
+   It writes evail.bin next to it. evail.bin is made from your own game file: don't share it.
+3. In your vodka folder (where its vodka.exe is), rename vodka.exe to vodka.exe.original.
+4. Copy vodka.exe and evail.bin from this folder into your vodka folder.
+5. Start vodka as usual and get in a vehicle: the speedometer shows. F4 opens its menu.
+
+REMOVE
+Delete vodka.exe and evail.bin in your vodka folder, and rename vodka.exe.original back to vodka.exe.
+To start once without the speedometer, set LARP_EVAIL=0.
+
+ABOUT THESE FILES
+vodka.exe       vodka $VodkaTag built from source with the patch in the repository below.
+evail-pack.exe  makes evail.bin: it reads your game file on your PC. No game files are in this download.
+SHA256SUMS.txt  checksums of the files.
+Source, build script and licence (GPL-3.0-or-later): https://github.com/evaildev/vodka-evail
+Not affiliated with Rockstar Games or Take-Two Interactive.
+"@
+    [IO.File]::WriteAllText((Join-Path $dir 'INSTALL.txt'), ($txt.Replace("`r`n", "`n").Replace("`n", "`r`n")))
+    $sums = Get-ChildItem $dir -File | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
+    [IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS.txt'), (($sums -join "`r`n") + "`r`n"))
+    $zip = "$dir.zip"
+    if (Test-Path $zip) { Remove-Item $zip -Force }
+    Compress-Archive -Path $dir -DestinationPath $zip
+    Step 'Done'
+    "$zip is ready, with SHA256 $((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())."
+    return
+}
+
+Step 'Packing evail.bin from your game file'
 Run 'evail-pack' { & $pack $Game (Join-Path $out 'evail.bin') }
 
 Step 'Done'

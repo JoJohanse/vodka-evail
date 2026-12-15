@@ -37,11 +37,21 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
 
 ## Before you start
 
-- This works only in **vodka v0.7.5 built from this repository**. The patch in `vodka/` changes vodka's own code to load the speedometer and draw it, so it does not work in other ports or other vodka versions as it is.
+- This works only in **vodka v0.7.5** with the `vodka.exe` from this repository (the download or your own build). The patch in `vodka/` changes vodka's own code to load the speedometer and draw it, so it does not work in other ports or other vodka versions as it is.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository. `evail.bin` is made on your PC from your own `game_scarlett_master.exe` and holds a few bytes of it, so don't share it.
 
-## Build and install
+## Download (no building)
+
+1. Install vodka v0.7.5 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
+2. Download the zip from this repository's [Releases](https://github.com/evaildev/vodka-evail/releases) and unzip it.
+3. Drag your own `game_scarlett_master.exe` onto `make-evail-bin.cmd`. It makes `evail.bin` next to it.
+4. In your vodka folder, rename `vodka.exe` to `vodka.exe.original`. Then copy `vodka.exe` and `evail.bin` from the unzipped folder into it.
+5. Start vodka as usual and get in a vehicle. **F4** opens the menu.
+
+The download has no game files and no `evail.bin`: `evail-pack.exe` makes it on your PC from your own game file. Its `vodka.exe` is vodka v0.7.5 built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
+
+## Build it yourself
 
 1. Install vodka v0.7.5 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
 2. Install [Git](https://git-scm.com), [Rust](https://rustup.rs) and the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (the C++ workload).
