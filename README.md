@@ -1,6 +1,6 @@
 # Evail Speedometer
 
-![Evail Speedometer](images/portwatch-banner.jpg)
+![Evail Speedometer](images/banner-speedometer.jpg)
 
 **Evail Speedometer** gives vehicles in GTA VI on PC a speedometer for each kind of vehicle, a
 key panel for their functions and a small settings menu of its own (F4). It is built into
