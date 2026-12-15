@@ -16,16 +16,21 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
 
 ## What it does
 
-- **Speedometer** in the lower right while you're in a vehicle: a dial for each kind of vehicle
+- **Speedometer** while you're in a vehicle: a dial for each kind of vehicle
   (car, motorcycle, bicycle, boat, plane, helicopter ...), with gear and RPM in cars.
 - **km/h or mph**.
+- **Where and how big**: lower right (the default), lower middle or right middle, at 80, 100, 125
+  or 150 %. It scales with the screen height, so it fits 1080p, 1440p, 4K and ultrawide alike.
 - **Key panel** above the speedometer: an icon and a keycap for each vehicle function that has a
   key (high beams, hazard lights, windows, trunk, hood, lock, engine), lit while it is on, plus the
   game's own headlight key.
-- **A small menu (F4)** in the speedometer's own look, just above it:
+- **A small menu (F4)** in the speedometer's own look, just above it (or beside it, where there is
+  no room above). On a controller: hold the **right stick** in and press **d-pad down**.
   - Speedometer on or off
   - Key panel on or off
   - Units: km/h or mph
+  - Position: lower right, lower middle or right middle
+  - Size: small, normal, large or extra large
   - The seven vehicle functions: Enter switches one, **Tab** gives it your own key
 - **Your own keys**: go to a function's row, press **Tab**, then the key. The keys are kept in
   `evail-keys.ini`, next to vodka's `bindings.ini`.
@@ -47,7 +52,7 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
 2. Download the zip from this repository's [Releases](https://github.com/evaildev/vodka-evail/releases) and unzip it.
 3. Drag your own `game_scarlett_master.exe` onto `make-evail-bin.cmd`. It makes `evail.bin` next to it.
 4. In your vodka folder, rename `vodka.exe` to `vodka.exe.original`. Then copy `vodka.exe` and `evail.bin` from the unzipped folder into it.
-5. Start vodka as usual and get in a vehicle. **F4** opens the menu.
+5. Start vodka as usual and get in a vehicle. **F4** opens the menu (on a controller: right stick held in + d-pad down).
 
 The download has no game files and no `evail.bin`: `evail-pack.exe` makes it on your PC from your own game file. Its `vodka.exe` is vodka v0.7.5 built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
 
@@ -61,20 +66,24 @@ The download has no game files and no `evail.bin`: `evail-pack.exe` makes it on 
    ```
    It clones vodka v0.7.5, applies the patch, builds `vodka.exe`, builds the speedometer and makes `evail.bin`. It takes 10 to 30 minutes and about 15 GB of free space.
 4. Copy `out\vodka.exe` and `out\evail.bin` next to the `vodka.exe` of your vodka install. Keep a copy of the original `vodka.exe`.
-5. Start vodka as usual and get in a vehicle. **F4** opens the menu.
+5. Start vodka as usual and get in a vehicle. **F4** opens the menu (on a controller: right stick held in + d-pad down).
 
 To remove it, put the original `vodka.exe` back and delete `evail.bin`. To start once without it, set `LARP_EVAIL=0`.
 
 ## Keys in the menu
 
-| Key | Does |
-|---|---|
-| F4 | Open and close the menu |
-| Up, Down | Move |
-| Enter | Switch the row |
-| Esc | Close |
-| Tab, then a key | Give the highlighted function a key |
-| Tab, then Backspace | Take the function's key away |
+| Key | Controller | Does |
+|---|---|---|
+| F4 | Right stick held in + d-pad down | Open and close the menu |
+| Up, Down | D-pad or left stick up, down | Move |
+| Page Up, Page Down | LB, RB | Move a page |
+| Enter | A | Switch the row |
+| Esc | B | Close |
+| Tab, then a key | | Give the highlighted function a key |
+| Tab, then Backspace | | Take the function's key away |
+
+Keys for the functions are set from the keyboard. While the menu is open, the game gets neither
+the keyboard nor the controller.
 
 ## Credits
 

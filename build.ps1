@@ -162,7 +162,9 @@ INSTALL
    It writes evail.bin next to it. evail.bin is made from your own game file: don't share it.
 3. In your vodka folder (where its vodka.exe is), rename vodka.exe to vodka.exe.original.
 4. Copy vodka.exe and evail.bin from this folder into your vodka folder.
-5. Start vodka as usual and get in a vehicle: the speedometer shows. F4 opens its menu.
+5. Start vodka as usual and get in a vehicle: the speedometer shows. F4 opens its menu
+   (on a controller: hold the right stick in and press d-pad down). Position and Size in the
+   menu move it and make it bigger or smaller.
 
 REMOVE
 Delete vodka.exe and evail.bin in your vodka folder, and rename vodka.exe.original back to vodka.exe.
@@ -191,4 +193,4 @@ Run 'evail-pack' { & $pack $Game (Join-Path $out 'evail.bin') }
 
 Step 'Done'
 "out\vodka.exe and out\evail.bin are ready. Copy both into the folder of your vodka $VodkaTag install,"
-"next to its vodka.exe (keep a copy of the original vodka.exe). Then start vodka as usual: the speedometer shows in a vehicle, and F4 opens its menu."
+"next to its vodka.exe (keep a copy of the original vodka.exe). Then start vodka as usual: the speedometer shows in a vehicle, and F4 (or right stick in + d-pad down) opens its menu."

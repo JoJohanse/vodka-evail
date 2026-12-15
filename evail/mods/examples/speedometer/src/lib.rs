@@ -1,11 +1,12 @@
-//! Evail Speedometer: a gauge for each kind of vehicle in the lower right corner, a key panel
+//! Evail Speedometer: a gauge for each kind of vehicle (by default in the lower right corner), a key panel
 //! above it for the vehicle's functions (high beams, hazard lights, windows, trunk, hood, lock,
 //! engine), and a small menu for both. A Z-ROX mod: it reads the vehicle and switches its
 //! functions in the game; the host (vodka with the Evail patch) draws the gauge, the panel and the
 //! menu, in the gauge's look (`zrox::speedo::menu_look`).
 //!
-//! **F4** opens the menu: the speedometer and the key panel on or off, km/h or mph, and a row for
-//! each vehicle function. Tab on a function's row gives it a key (the host keeps the keys in
+//! **F4** (on a pad: the right stick held in, then d-pad down) opens the menu: the speedometer and
+//! the key panel on or off, km/h or mph, where it sits and how big it is, and a row for each
+//! vehicle function. Tab on a function's row gives it a key (the host keeps the keys in
 //! `evail-keys.ini`); on the first start the functions get 1 to 7 where the game leaves them free.
 
 #![no_std]
@@ -18,7 +19,7 @@ mod natives;
 mod vehicle_kinds;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use zrox::menu::{Event, Menu, MenuHandler, Page, Row};
 use zrox::{Error, Flow, Game, Key, Mod, Result};
@@ -29,12 +30,26 @@ static SPEEDO_ON: AtomicBool = AtomicBool::new(true);
 static KEYS_ON: AtomicBool = AtomicBool::new(true);
 /// The speed in mph (else km/h).
 static MPH: AtomicBool = AtomicBool::new(false);
+/// Where the gauge and the menu sit, and how big they are: indexes into [`PLACES`] and [`SIZES`].
+static PLACE: AtomicUsize = AtomicUsize::new(0);
+static SIZE: AtomicUsize = AtomicUsize::new(1);
+
+/// The Position row's places, as the host knows them, and their names.
+const PLACES: [(u32, &str); 3] = [
+    (zrox::speedo::LOWER_RIGHT, "Lower right"),
+    (zrox::speedo::LOWER_MIDDLE, "Lower middle"),
+    (zrox::speedo::RIGHT_MIDDLE, "Right middle"),
+];
+/// The Size row's sizes in percent, and their names.
+const SIZES: [(u32, &str); 4] = [(80, "Small"), (100, "Normal"), (125, "Large"), (150, "Extra large")];
 
 const MAIN: u32 = 0;
 const ROW_SPEEDO: usize = 0;
 const ROW_KEYS: usize = 1;
 const ROW_UNITS: usize = 2;
-const FIRST_FUNCTION: usize = 3;
+const ROW_PLACE: usize = 3;
+const ROW_SIZE: usize = 4;
+const FIRST_FUNCTION: usize = 5;
 
 /// The vehicle functions, in row order: the row's label (the host's key panel finds a function's
 /// key by it), what it does, and its bit in `functions.rs`.
@@ -62,11 +77,18 @@ fn register(m: &mut Mod) {
         SPEEDO_ON.store(store.get_bool("speedometer").unwrap_or(true), Relaxed);
         KEYS_ON.store(store.get_bool("key_panel").unwrap_or(true), Relaxed);
         MPH.store(store.get_bool("mph").unwrap_or(false), Relaxed);
+        let place = store.get_i64("position").and_then(|p| PLACES.iter().position(|&(id, _)| i64::from(id) == p)).unwrap_or(0);
+        let size = store.get_i64("size").and_then(|s| SIZES.iter().position(|&(pct, _)| i64::from(pct) == s)).unwrap_or(1);
+        PLACE.store(place, Relaxed);
+        SIZE.store(size, Relaxed);
+        send_layout();
         zrox::log!(
-            "speedometer: {}, key panel: {}, {}",
+            "speedometer: {}, key panel: {}, {}, {}, {}",
             on_off(SPEEDO_ON.load(Relaxed)),
             on_off(KEYS_ON.load(Relaxed)),
-            if MPH.load(Relaxed) { "mph" } else { "km/h" }
+            if MPH.load(Relaxed) { "mph" } else { "km/h" },
+            PLACES[place].1,
+            SIZES[size].1
         );
         // As often as the game lets it: the gear and the revs change fast.
         let mut gauge = gauge::State::default();
@@ -84,6 +106,13 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
+/// Tells the host where to draw the gauge and the menu, and how big.
+fn send_layout() {
+    let (place, _) = PLACES[PLACE.load(Relaxed) % PLACES.len()];
+    let (percent, _) = SIZES[SIZE.load(Relaxed) % SIZES.len()];
+    zrox::speedo::layout(place, percent);
+}
+
 /// The menu's one page.
 fn rows() -> Vec<Row> {
     let mut rows = alloc::vec![
@@ -94,6 +123,12 @@ fn rows() -> Vec<Row> {
         Row::action("Units")
             .detail(if MPH.load(Relaxed) { "mph" } else { "km/h" })
             .description("The speed in km/h or mph. Boats and aircraft show knots too."),
+        Row::action("Position")
+            .detail(PLACES[PLACE.load(Relaxed) % PLACES.len()].1)
+            .description("Where the speedometer and this menu sit: the lower right corner, the middle of the bottom edge, or the middle of the right edge."),
+        Row::action("Size")
+            .detail(SIZES[SIZE.load(Relaxed) % SIZES.len()].1)
+            .description("How big the speedometer and this menu are: small, normal, large or extra large."),
     ];
     for (label, what, _) in FUNCTIONS {
         rows.push(Row::action(label).description(alloc::format!("{what} Tab: change its key.")));
@@ -131,6 +166,26 @@ impl MenuHandler for SpeedoMenu {
                     page.set_rows(rows());
                 }
                 zrox::log!("units: {}", if mph { "mph" } else { "km/h" });
+            }
+            Event::Selected { page: MAIN, row: ROW_PLACE } => {
+                let place = (PLACE.load(Relaxed) + 1) % PLACES.len();
+                PLACE.store(place, Relaxed);
+                g.store().set("position", PLACES[place].0)?;
+                send_layout();
+                if let Some(page) = menu.page_mut() {
+                    page.set_rows(rows());
+                }
+                zrox::log!("position: {}", PLACES[place].1);
+            }
+            Event::Selected { page: MAIN, row: ROW_SIZE } => {
+                let size = (SIZE.load(Relaxed) + 1) % SIZES.len();
+                SIZE.store(size, Relaxed);
+                g.store().set("size", SIZES[size].0)?;
+                send_layout();
+                if let Some(page) = menu.page_mut() {
+                    page.set_rows(rows());
+                }
+                zrox::log!("size: {}", SIZES[size].1);
             }
             Event::Selected { page: MAIN, row } if row >= FIRST_FUNCTION => {
                 let Some(&(label, _, bit)) = FUNCTIONS.get(row - FIRST_FUNCTION) else { return Ok(()) };

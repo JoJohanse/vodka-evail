@@ -128,6 +128,19 @@ pub mod speedo {
         crate::runtime::MENU_LOOK.store(look, core::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Places for [`layout`]: the lower right corner (the default), the middle of the bottom
+    /// edge, the middle of the right edge.
+    pub const LOWER_RIGHT: u32 = 0;
+    pub const LOWER_MIDDLE: u32 = 1;
+    pub const RIGHT_MIDDLE: u32 = 2;
+
+    /// Where and how big the host draws the gauge and the speedometer's menu: `place` one of the
+    /// places above, `percent` the size (100 the normal one; the host takes 50 to 200).
+    pub fn layout(place: u32, percent: u32) {
+        let word = (place & 0xFF) | (percent.min(0xFF) << 8);
+        crate::runtime::LAYOUT.store(word, core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// One reading of the vehicle the player is in.
     pub struct Reading<'a> {
         /// m/s.

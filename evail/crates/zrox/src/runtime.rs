@@ -1143,6 +1143,7 @@ mod pad_share {
     /// Tells the host whether the menu is open, with a heartbeat so a gone menu ends the hold.
     /// The menu's look goes first, so a host that saw the heartbeat move knows it.
     pub fn set_open(page: usize, open: bool) {
+        word(page, LAYOUT).store(super::LAYOUT.load(Ordering::Relaxed), Ordering::Release);
         word(page, MENU_LOOK).store(super::MENU_LOOK.load(Ordering::Relaxed), Ordering::Release);
         word(page, MENU_OPEN).store(open as u32, Ordering::Release);
         word(page, HEARTBEAT).fetch_add(1, Ordering::AcqRel);
@@ -1244,6 +1245,8 @@ mod pad_share {
     const SPEED_REDLINE: usize = 1720;
     // 2026-12-15 (Evail Speedometer): how the host draws the menu (crate::speedo::menu_look).
     const MENU_LOOK: usize = 1724;
+    // 2026-12-15 (Evail Speedometer's Position and Size rows): crate::speedo::layout.
+    const LAYOUT: usize = 1728;
 
     /// Publishes the speedometer's state for the host.
     pub fn write_speed(page: usize, show: bool, cms: u32) {
@@ -1293,6 +1296,9 @@ mod pad_share {
 
 /// How the host draws the menu (crate::speedo::menu_look), written with each heartbeat.
 pub(crate) static MENU_LOOK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Where and how big the host draws the gauge and its menu (crate::speedo::layout), written with
+/// each heartbeat.
+pub(crate) static LAYOUT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Evail speedometer (2026-12-14): `Some(m/s)` shows the speed in the host's corner, `None` hides
 /// it. Does nothing until the host's page was found (or with a host that doesn't draw).
