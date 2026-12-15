@@ -14,6 +14,8 @@ Results: out\vodka.exe and out\evail.bin.
 With -Release it makes the ready-made download instead, and needs no game file:
 out\evail-speedometer-<Version>-vodka-<tag>.zip with vodka.exe, evail-pack.exe and
 make-evail-bin.cmd, but no evail.bin (each player makes their own from their own game file).
+Run it from a folder outside your user folder (such as C:\vodka-evail): the programs name the
+folder they were built in, and the download is refused if that is your user folder.
 
 Needs: Git, Rust (rustup, stable toolchain, target x86_64-pc-windows-msvc) and the Visual Studio
 Build Tools with the C++ workload. About 15 GB of free disk and 10-30 minutes.
@@ -50,7 +52,7 @@ $patch = Join-Path $here "vodka\vodka-$VodkaTag-evail.patch"
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
 # Rust writes source paths into the programs (panic messages): these flags put short names in place
-# of your user folder, Cargo's folder and this folder, so a vodka.exe you share holds no local paths.
+# of your user folder, Cargo's folder and this folder, so a vodka.exe you share does not name your user folder.
 # The last match wins, so the most specific comes last.
 function Remap-Flags {
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
@@ -58,14 +60,14 @@ function Remap-Flags {
     @("--remap-path-prefix=$env:USERPROFILE=~", "--remap-path-prefix=$rustupHome=rustup",
       "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$here=vodka-evail")
 }
-# Local paths left in a program (ASCII or UTF-16): the user folder and this folder.
-function Find-LocalPaths([string]$file) {
+# How often a path is in a program (ASCII or UTF-16).
+function Count-Path([string]$file, [string]$path) {
     $bytes = [IO.File]::ReadAllBytes($file)
-    $texts = [Text.Encoding]::ASCII.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)
-    foreach ($p in $env:USERPROFILE, $here) {
-        $n = 0; foreach ($t in $texts) { $n += ([regex]::Matches($t, [regex]::Escape($p), 'IgnoreCase')).Count }
-        if ($n) { "$n x $p" }
+    $n = 0
+    foreach ($t in [Text.Encoding]::ASCII.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)) {
+        $n += ([regex]::Matches($t, [regex]::Escape($path), 'IgnoreCase')).Count
     }
+    $n
 }
 function Run([string]$what, [scriptblock]$cmd) {
     # Git and cargo write their progress to stderr: only the exit code tells a failure.
@@ -138,9 +140,14 @@ Remove-Item env:ZROX_DEFAULT_MOD, env:ZROX_DEFAULT_CONFIG, env:CARGO_ENCODED_RUS
 $pack = Join-Path $here 'evail\crates\evail-pack\target\release\evail-pack.exe'
 if ($Release) {
     Step 'Making the download (no evail.bin in it: each player makes their own)'
-    $left = foreach ($f in (Join-Path $out 'vodka.exe'), $pack) { Find-LocalPaths $f | ForEach-Object { "$(Split-Path -Leaf $f): $_" } }
-    if ($left) { $left; throw 'local paths are still in the programs: not making the download' }
-    'no local paths in vodka.exe or evail-pack.exe'
+    # Your user folder (and so your Windows name) must not be in a program you share. This folder can
+    # be: vodka finds its source folder through it (CARGO_MANIFEST_DIR) and the C code of its audio
+    # decoder names its files, so make downloads from a plain folder such as C:\vodka-evail.
+    foreach ($f in (Join-Path $out 'vodka.exe'), $pack) {
+        $mine = Count-Path $f $env:USERPROFILE
+        if ($mine) { throw "$(Split-Path -Leaf $f) holds your user folder $mine times: build from a folder outside it (such as C:\vodka-evail)" }
+        "$(Split-Path -Leaf $f): your user folder 0 times, this folder $(Count-Path $f $here) times"
+    }
     $name = "evail-speedometer-$Version-vodka-$VodkaTag"
     $dir = Join-Path $out $name
     if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
