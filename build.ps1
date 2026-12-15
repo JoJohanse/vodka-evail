@@ -49,6 +49,24 @@ $out = Join-Path $here 'out'
 $patch = Join-Path $here "vodka\vodka-$VodkaTag-evail.patch"
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
+# Rust writes source paths into the programs (panic messages): these flags put short names in place
+# of your user folder, Cargo's folder and this folder, so a vodka.exe you share holds no local paths.
+# The last match wins, so the most specific comes last.
+function Remap-Flags {
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+    @("--remap-path-prefix=$env:USERPROFILE=~", "--remap-path-prefix=$rustupHome=rustup",
+      "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$here=vodka-evail")
+}
+# Local paths left in a program (ASCII or UTF-16): the user folder and this folder.
+function Find-LocalPaths([string]$file) {
+    $bytes = [IO.File]::ReadAllBytes($file)
+    $texts = [Text.Encoding]::ASCII.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)
+    foreach ($p in $env:USERPROFILE, $here) {
+        $n = 0; foreach ($t in $texts) { $n += ([regex]::Matches($t, [regex]::Escape($p), 'IgnoreCase')).Count }
+        if ($n) { "$n x $p" }
+    }
+}
 function Run([string]$what, [scriptblock]$cmd) {
     # Git and cargo write their progress to stderr: only the exit code tells a failure.
     $ErrorActionPreference = 'Continue'
@@ -92,28 +110,37 @@ if ($applied) {
 
 Step 'Building vodka.exe (takes a while)'
 $env:CARGO_TARGET_DIR = Join-Path $work 'vodka-target'
-$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+# As vodka's own release build (x86-64-v3, fat LTO, one codegen unit), with the paths taken out and
+# only the .pdb's file name (not its folder) written into vodka.exe.
+Remove-Item env:RUSTFLAGS -ErrorAction SilentlyContinue
+$env:CARGO_ENCODED_RUSTFLAGS = (@('-Ctarget-cpu=x86-64-v3', '-Clink-arg=/PDBALTPATH:%_PDB%') + (Remap-Flags)) -join [char]0x1f
 $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
 Push-Location $vodka
 try { Run 'cargo build (vodka)' { cargo build --release --locked -p larp --target x86_64-pc-windows-msvc } } finally { Pop-Location }
 Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\vodka.exe') (Join-Path $out 'vodka.exe') -Force
-Remove-Item env:CARGO_TARGET_DIR, env:RUSTFLAGS, env:CARGO_PROFILE_RELEASE_LTO, env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+Remove-Item env:CARGO_TARGET_DIR, env:CARGO_ENCODED_RUSTFLAGS, env:CARGO_PROFILE_RELEASE_LTO, env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 
 Step 'Building the speedometer mod and evail-pack'
 $mod = Join-Path $here 'evail\mods\examples\speedometer'
+# The mod's own link flags are in its .cargo\config.toml; --config adds the path flags to them.
+$modFlags = 'target.x86_64-pc-windows-msvc.rustflags=[' + ((Remap-Flags | ForEach-Object { "'$_'" }) -join ', ') + ']'
 Push-Location $mod
-try { Run 'cargo build (speedometer)' { cargo build --release } } finally { Pop-Location }
+try { Run 'cargo build (speedometer)' { cargo build --release --config $modFlags } } finally { Pop-Location }
 # evail-pack carries the mod it links: the speedometer and its settings.
 $env:ZROX_DEFAULT_MOD = Join-Path $mod 'target\x86_64-pc-windows-msvc\release\zrox_speedometer.dll'
 $env:ZROX_DEFAULT_CONFIG = Join-Path $mod 'zrox.toml'
+$env:CARGO_ENCODED_RUSTFLAGS = (Remap-Flags) -join [char]0x1f
 Push-Location (Join-Path $here 'evail\crates\evail-pack')
 try { Run 'cargo build (evail-pack)' { cargo build --release } } finally { Pop-Location }
-Remove-Item env:ZROX_DEFAULT_MOD, env:ZROX_DEFAULT_CONFIG
+Remove-Item env:ZROX_DEFAULT_MOD, env:ZROX_DEFAULT_CONFIG, env:CARGO_ENCODED_RUSTFLAGS
 
 $pack = Join-Path $here 'evail\crates\evail-pack\target\release\evail-pack.exe'
 if ($Release) {
     Step 'Making the download (no evail.bin in it: each player makes their own)'
+    $left = foreach ($f in (Join-Path $out 'vodka.exe'), $pack) { Find-LocalPaths $f | ForEach-Object { "$(Split-Path -Leaf $f): $_" } }
+    if ($left) { $left; throw 'local paths are still in the programs: not making the download' }
+    'no local paths in vodka.exe or evail-pack.exe'
     $name = "evail-speedometer-$Version-vodka-$VodkaTag"
     $dir = Join-Path $out $name
     if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
