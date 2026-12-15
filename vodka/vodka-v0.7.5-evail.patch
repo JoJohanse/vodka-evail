@@ -1,0 +1,3996 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index dfafdd8..f2b07aa 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -63,6 +63,8 @@ pub fn run(
+     drop(prepared);
+     drop(original);
+     larp_hle::runtime::set_main_image(image.base());
++    // Evail's place after the image held before vodka's own memory can take it (added 2026-12-12).
++    larp_hle::modules::gameinput::hold_evail_place(image.base());
+     larp_hle::runtime::set_image_path(image.base(), exe);
+     larp_hle::modules::kernel::set_title_args(exe, title_args);
+     println!(
+@@ -322,6 +324,13 @@ pub fn run(
+     #[cfg(feature = "diagnostics")]
+     crate::hooks::speech(&hash, image.base());
+     crate::hooks::video_planes(&hash, image.base());
++    // The aim slowed as much as the view zooms in on foot (added 2026-12-12, from our larp
++    // build's fov.rs of 2026-12-09): the title's own look scale reads 1 while aiming.
++    // SAFETY: the mapped title image; no title thread runs yet.
++    unsafe { larp_hle::aimzoom::install(&hash, image.base()) };
++    // Evail, the mod menu: F4 (added 2026-12-12 for vodka; bin\evail.bin from evail-pack).
++    // After the other hooks: it checks the bytes it replaces and stays out if one of them took the place.
++    larp_hle::modules::gameinput::install_evail(image.base());
+     crate::heap_events::heap_events(&hash, image.base());
+     let late = LateDlls {
+         host: resolver.host.clone(),
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index 9e8df02..290e3fc 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -15,9 +15,14 @@
+ //! on the recording threads. The performance panel is rasterized and
+ //! uploaded by its own worker, so a present only records the copy.
+ 
++mod canvas;
+ mod font;
++pub mod gauge;
++pub mod list;
+ pub mod perf;
+ 
++pub use list::{ListKind, ListMenu, ListRow, MenuLook};
++
+ use std::sync::{Mutex, OnceLock};
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ 
+@@ -99,9 +104,15 @@ enum Place {
+     Middle = 0,
+     Corner = 1,
+     Top = 2,
++    /// The left side, halfway down: the Evail menu ([`show_list`], added 2026-12-12 for vodka),
++    /// drawn in Darner's look by `list.rs`.
++    Side = 3,
++    /// The lower right corner: Evail's speedometer ([`show_speed`], added 2026-12-14), drawn by
++    /// `list.rs` in the menu's look.
++    Speed = 4,
+ }
+ 
+-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
++const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Side, Place::Speed];
+ 
+ /// A place's panel: whether it shows, and the panel with its number (one
+ /// more at each show, over all places).
+@@ -110,7 +121,18 @@ struct Slot {
+     panel: Mutex<Option<(u64, Panel)>>,
+ }
+ 
+-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
++static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
++/// The Evail menu shown at the side, with its number (from the same count as the panels').
++static LIST: Mutex<Option<(u64, ListMenu)>> = Mutex::new(None);
++/// The speedometer shown in the lower right corner, with its number (the same count).
++static SPEED: Mutex<Option<(u64, gauge::Gauge)>> = Mutex::new(None);
++/// The speedometer drawn by its thread: its number, the output height it was drawn for, the
++/// picture. Cleared when it hides, so a vehicle's old gauge never shows for the next one.
++static SPEED_DRAWN: Mutex<Option<(u64, u32, std::sync::Arc<gauge::Rgba>)>> = Mutex::new(None);
++/// The output height the present last drew the speedometer at (0: not yet).
++static SPEED_OUT_H: AtomicU32 = AtomicU32::new(0);
++/// Wakes the speedometer's drawing thread.
++static GAUGE_DRAWER: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+ /// Whether any panel shows: the one thing the present reads while none does.
+ static SHOWN: AtomicBool = AtomicBool::new(false);
+ /// Held while a place's flag and [`SHOWN`] change together, so that one
+@@ -185,6 +207,89 @@ pub(crate) fn hide_top() {
+     take_away(Place::Top);
+ }
+ 
++/// Shows the Evail menu at the left side from the next present on, in place of the one shown
++/// there.
++pub fn show_list(menu: ListMenu) {
++    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
++    *LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, menu));
++    mark_shown(Place::Side);
++}
++
++/// Shows no Evail menu from the next present on.
++pub fn hide_list() {
++    take_away(Place::Side);
++}
++
++/// Shows Evail's speedometer (second version: a gauge of the vehicle's kind, `gauge.rs`) in the
++/// lower right corner from the next present on.
++pub fn show_gauge(g: gauge::Gauge) {
++    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
++    *SPEED.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, g));
++    wake_gauge_drawer();
++    mark_shown(Place::Speed);
++}
++
++/// Shows no speedometer from the next present on.
++pub fn hide_speed() {
++    take_away(Place::Speed);
++    *SPEED.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    *SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
++}
++
++/// Has the speedometer's thread (started the first time) draw the newest gauge at the output's
++/// height.
++fn wake_gauge_drawer() {
++    let tx = GAUGE_DRAWER.get_or_init(|| {
++        let (tx, rx) = std::sync::mpsc::channel::<()>();
++        let spawned = std::thread::Builder::new().name("evail-gauge".into()).spawn(move || {
++            while rx.recv().is_ok() {
++                while rx.try_recv().is_ok() {}
++                draw_newest_gauge();
++            }
++        });
++        if let Err(e) = spawned {
++            tracing::warn!("overlay: no thread for the speedometer: {e}");
++        }
++        tx
++    });
++    let _ = tx.send(());
++}
++
++/// Draws the newest gauge, unless it is drawn already at this height; kept only if it is still
++/// the newest when done.
++fn draw_newest_gauge() {
++    let out_h = SPEED_OUT_H.load(Ordering::Relaxed);
++    if out_h == 0 {
++        return;
++    }
++    let Some((number, g)) = SPEED.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
++    if SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(n, h, _)| *n == number && *h == out_h) {
++        return;
++    }
++    let Some(picture) = gauge::render(&g, out_h) else { return };
++    let newest = SPEED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(n, _)| *n);
++    if newest == Some(number) {
++        *SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, out_h, std::sync::Arc::new(picture)));
++    }
++}
++
++/// Where the speedometer of `size` goes on an output `width` x `height`: the lower right corner,
++/// as far from the edges as the minimap is from the lower left (44 and 40 pixels at 1440p).
++fn speed_at((width, height): (u32, u32), (w, h): (u32, u32)) -> (u32, u32) {
++    let k = height as f32 / 1440.0;
++    let (mx, my) = ((44.0 * k).round() as u32, (40.0 * k).round() as u32);
++    (width.saturating_sub(w + mx), height.saturating_sub(h + my))
++}
++
++/// Where Evail Speedometer's small menu of `size` goes: in line with the speedometer's right
++/// edge, its bottom just above the tallest gauge with a two-row key panel (1050 of 1440 lines), so
++/// it stays put whatever the gauge below it is.
++fn gauge_menu_at((width, height): (u32, u32), (w, h): (u32, u32)) -> (u32, u32) {
++    let k = height as f32 / 1440.0;
++    let (mx, bottom) = ((44.0 * k).round() as u32, (1050.0 * k).round() as u32);
++    (width.saturating_sub(w + mx), bottom.saturating_sub(h))
++}
++
+ /// Whether a panel is to be drawn.
+ pub(crate) fn shown() -> bool {
+     SHOWN.load(Ordering::Acquire)
+@@ -796,14 +901,205 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
+ pub(crate) use copy::record;
+ use copy::{Output as CornerOutput, Prepared, prepare_corner};
+ 
++/// A painted picture blended over the back buffer by each pixel's alpha:
++/// one triangle whose pixel shader reads the picture from an upload
++/// buffer (after Darner's see-through pass, host/overlay.rs).
++mod blend {
++    use std::sync::{Mutex, OnceLock};
++
++    use windows::Win32::Foundation::RECT;
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::Win32::Graphics::Dxgi::Common::*;
++    use windows::core::s;
++
++    use crate::host::{Host, transition};
++
++    const SOURCE: &str = r#"
++#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
++cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
++ByteAddressBuffer picture : register(t0);
++static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
++static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
++static const float3x3 BT709_TO_BT2020 = {
++    0.6274039, 0.3292830, 0.0433131,
++    0.0690973, 0.9195404, 0.0113623,
++    0.0163914, 0.0880133, 0.8955953,
++};
++[RootSignature(RS)]
++float4 corner(uint i : SV_VertexID) : SV_Position {
++    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
++}
++[RootSignature(RS)]
++float4 shade(float4 at : SV_Position) : SV_Target {
++    // Kept inside the picture: helper lanes past its edge must not read
++    // outside the buffer (a root view has no bounds check).
++    uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
++    uint word = picture.Load(p.y * pitch + p.x * 4);
++    float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
++    if (linear_light != 0) {
++        float3 lo = c.rgb / 12.92;
++        float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
++        c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
++    }
++    if (pq != 0) {
++        c.rgb = mul(BT709_TO_BT2020, pow(c.rgb, 2.2)) * (paper_white / 10000.0);
++        float3 q = pow(saturate(c.rgb), PQ_M1);
++        c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2);
++    }
++    return c;
++}
++"#;
++
++    struct Pass {
++        root: ID3D12RootSignature,
++        vs: Vec<u8>,
++        ps: Vec<u8>,
++        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
++    }
++    // SAFETY: D3D12 objects are free-threaded.
++    unsafe impl Send for Pass {}
++    // SAFETY: as above.
++    unsafe impl Sync for Pass {}
++
++    fn pass(host: &Host) -> Option<&'static Pass> {
++        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
++        PASS.get_or_init(|| {
++            let made = || -> windows::core::Result<Pass> {
++                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
++                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
++                // SAFETY: the root signature is inside the pixel shader.
++                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
++                Ok(Pass { root, vs, ps, made: Mutex::default() })
++            };
++            made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
++        })
++        .as_ref()
++    }
++
++    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
++        let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
++            return p.clone();
++        }
++        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
++        let mut blend = D3D12_BLEND_DESC::default();
++        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
++            BlendEnable: true.into(),
++            SrcBlend: D3D12_BLEND_SRC_ALPHA,
++            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
++            BlendOp: D3D12_BLEND_OP_ADD,
++            SrcBlendAlpha: D3D12_BLEND_ZERO,
++            DestBlendAlpha: D3D12_BLEND_ONE,
++            BlendOpAlpha: D3D12_BLEND_OP_ADD,
++            RenderTargetWriteMask: 0x7,
++            ..Default::default()
++        };
++        let mut formats = [DXGI_FORMAT(0); 8];
++        formats[0] = format;
++        // SAFETY: the description points at live data and never releases its pointer.
++        let p = unsafe {
++            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&pass.root),
++                VS: code(&pass.vs[..]),
++                PS: code(&pass.ps[..]),
++                BlendState: blend,
++                SampleMask: u32::MAX,
++                RasterizerState: D3D12_RASTERIZER_DESC {
++                    FillMode: D3D12_FILL_MODE_SOLID,
++                    CullMode: D3D12_CULL_MODE_NONE,
++                    DepthClipEnable: true.into(),
++                    ..Default::default()
++                },
++                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++                NumRenderTargets: 1,
++                RTVFormats: formats,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            };
++            host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
++        }
++        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
++        .ok();
++        made.push((format.0, p.clone()));
++        p
++    }
++
++    fn takes(format: DXGI_FORMAT) -> bool {
++        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
++            .contains(&format)
++    }
++
++    /// Whether a picture can be blended over a back buffer of `format`.
++    pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
++        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
++    }
++
++    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
++    /// blended over `back` (a copy destination, left so) at `at`.
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn draw(
++        host: &Host,
++        list: &ID3D12GraphicsCommandList,
++        back: &ID3D12Resource,
++        format: DXGI_FORMAT,
++        (width, height): (u32, u32),
++        picture: &ID3D12Resource,
++        pitch: u32,
++        at: (u32, u32),
++        size: (u32, u32),
++    ) -> bool {
++        if !takes(format) || at.0 >= width || at.1 >= height {
++            return false;
++        }
++        let Some(pass) = pass(host) else { return false };
++        let Some(pipeline) = pipeline(host, pass, format) else { return false };
++        let rtv = host.rtv(0, Some(back), None);
++        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
++        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
++        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
++        let rect = RECT {
++            left: at.0 as i32,
++            top: at.1 as i32,
++            right: (at.0 + size.0).min(width) as i32,
++            bottom: (at.1 + size.1).min(height) as i32,
++        };
++        // SAFETY: an open list; live resources; the pass lives as long as the process.
++        unsafe {
++            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
++            list.SetGraphicsRootSignature(&pass.root);
++            list.SetPipelineState(&pipeline);
++            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
++            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
++            list.OMSetRenderTargets(1, Some(&rtv), false, None);
++            list.RSSetViewports(&[D3D12_VIEWPORT {
++                TopLeftX: 0.0,
++                TopLeftY: 0.0,
++                Width: width as f32,
++                Height: height as f32,
++                MinDepth: 0.0,
++                MaxDepth: 1.0,
++            }]);
++            list.RSSetScissorRects(&[rect]);
++            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
++            list.DrawInstanced(3, 1, 0, 0);
++            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
++        }
++        true
++    }
++}
++
+ /// The copy of the drawn panel into the back buffer (D3D12).
+ mod copy {
+     use std::sync::Mutex;
++    use std::sync::atomic::Ordering;
+ 
+     use windows::Win32::Graphics::Direct3D12::*;
+     use windows::Win32::Graphics::Dxgi::Common::*;
+ 
+-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode, perf, raster, scale, size};
++    use super::{
++        LIST, Look, PLACES, Panel, Picture, Place, SLOTS, SPEED_DRAWN, SPEED_OUT_H, Texel, changed_panel, encode, perf, raster, scale, size,
++        gauge_menu_at, speed_at, wake_gauge_drawer, MenuLook,
++    };
+ 
+     /// A place's drawn panel: an upload buffer laid out as a texture of the
+     /// back buffer's format, for one output, and the number of the panel in
+@@ -836,6 +1132,8 @@ mod copy {
+         buffer: ID3D12Resource,
+         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+         inset: u32,
++        /// RGBA with alpha, blended over the frame (`super::blend`), not copied (the speedometer).
++        blend: bool,
+     }
+ 
+     /// Between the corner's panel and the output's edges, before scaling.
+@@ -852,7 +1150,7 @@ mod copy {
+         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
+     }
+ 
+-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
++    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
+ 
+     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
+         Some(match format {
+@@ -923,7 +1221,41 @@ mod copy {
+         };
+         // SAFETY: the new mapped buffer holds pitch bytes for each row.
+         unsafe { encode(picture, texel, data, pitch as usize) };
+-        Some(Prepared { buffer, footprint, inset })
++        Some(Prepared { buffer, footprint, inset, blend: false })
++    }
++
++    /// The speedometer's picture in an upload buffer: RGBA rows as they are, for the blend pass;
++    /// or, where the back buffer's format has no blend pass, laid over its plate's colour and
++    /// copied solid like the panels.
++    fn prepare_gauge(host: &crate::host::Host, picture: &super::gauge::Rgba, format: DXGI_FORMAT, texel: Texel) -> Option<Prepared> {
++        if super::blend::ready(host, format) {
++            let pitch = u64::from(picture.width) * 4;
++            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
++            // SAFETY: the new mapped buffer holds the picture's rows, `pitch` bytes each; nothing
++            // reads it yet.
++            unsafe { std::ptr::copy_nonoverlapping(picture.pixels.as_ptr().cast::<u8>(), data, picture.pixels.len() * 4) };
++            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                Offset: 0,
++                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++                    Width: picture.width,
++                    Height: picture.height,
++                    Depth: 1,
++                    RowPitch: pitch as u32,
++                },
++            };
++            return Some(Prepared { buffer, footprint, inset: 0, blend: true });
++        }
++        const PLATE: [f32; 3] = [12.0, 16.0, 26.0];
++        let pixels = picture
++            .pixels
++            .iter()
++            .map(|p| {
++                let a = f32::from(p[3]) / 255.0;
++                [0, 1, 2].map(|i| (f32::from(p[i]) * a + PLATE[i] * (1.0 - a)).round() as u8)
++            })
++            .collect();
++        prepare(host, &Picture { width: picture.width, height: picture.height, pixels }, format, texel, 0)
+     }
+ 
+     pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
+@@ -978,12 +1310,73 @@ mod copy {
+             *drawn = None;
+         }
+         let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, number: 0 });
++        // The side's Evail menu is drawn by `list.rs`, in Darner's look, at the output's size.
++        // Evail Speedometer's small menu (2026-12-15) by `gauge.rs`, dark glass blended over the
++        // frame above the gauge's corner.
++        if place == Place::Side {
++            let fresh = LIST
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .as_ref()
++                .filter(|(n, _)| *n != d.number)
++                .map(|(n, m)| (*n, m.clone()));
++            if let Some((number, menu)) = fresh {
++                if menu.look == MenuLook::Gauge {
++                    if let Some(picture) = super::gauge::render_menu(&menu, height) {
++                        d.panel = Some(prepare_gauge(host, &picture, format, texel)?);
++                        d.number = number;
++                    }
++                } else if let Some(picture) = super::list::render(&menu, width, height) {
++                    d.panel = Some(prepare(host, &picture, format, texel, (width / 40).max(8))?);
++                    d.number = number;
++                }
++            }
++            let panel = d.panel.as_ref()?;
++            if panel.blend {
++                let f = panel.footprint.Footprint;
++                if f.Width > width || f.Height > height {
++                    return None;
++                }
++                let at = gauge_menu_at((width, height), (f.Width, f.Height));
++                return super::blend::draw(host, list, back, format, (width, height), &panel.buffer, f.RowPitch, at, (f.Width, f.Height))
++                    .then(|| panel.buffer.clone());
++            }
++            return record_prepared(list, back, width, height, place, panel);
++        }
++        // Evail's speedometer (second version): a gauge of the vehicle's kind, drawn by
++        // `gauge.rs` on its own thread whenever the reading changes (a few milliseconds the
++        // present does not wait for) and blended over the frame by its alpha.
++        if place == Place::Speed {
++            if SPEED_OUT_H.swap(height, Ordering::Relaxed) != height {
++                wake_gauge_drawer();
++            }
++            let (number, drawn_h, picture) = SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
++            if number != d.number {
++                if drawn_h != height {
++                    return None;
++                }
++                d.panel = Some(prepare_gauge(host, &picture, format, texel)?);
++                d.number = number;
++            }
++            let panel = d.panel.as_ref()?;
++            if panel.blend {
++                let f = panel.footprint.Footprint;
++                if f.Width > width || f.Height > height {
++                    return None;
++                }
++                let at = speed_at((width, height), (f.Width, f.Height));
++                return super::blend::draw(host, list, back, format, (width, height), &panel.buffer, f.RowPitch, at, (f.Width, f.Height))
++                    .then(|| panel.buffer.clone());
++            }
++            return record_prepared(list, back, width, height, place, panel);
++        }
+         let look_of = |panel: &Panel| match place {
+             Place::Middle => {
+                 let s = scale(panel, width, height);
+                 (s > 0).then(|| Look::menu(s))
+             }
+             Place::Corner | Place::Top => corner_look(panel, output),
++            Place::Side | Place::Speed => None,
+         };
+         if let Some((number, panel)) = changed_panel(place, d.number) {
+             // An unrenderable replacement must not freeze the old panel.
+@@ -1006,7 +1399,7 @@ mod copy {
+         place: Place,
+         panel: &Prepared,
+     ) -> Option<ID3D12Resource> {
+-        let Prepared { buffer, footprint, inset } = panel;
++        let Prepared { buffer, footprint, inset, .. } = panel;
+         let inset = *inset;
+         let f = footprint.Footprint;
+         if f.Width + inset > width || f.Height + inset > height {
+@@ -1016,6 +1409,9 @@ mod copy {
+             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+             Place::Corner => (inset, inset),
+             Place::Top => ((width - f.Width) / 2, inset),
++            Place::Side => (inset, (height - f.Height) / 2),
++            // Above the bottom edge by a twelfth of the height (clear of the subtitles' line).
++            Place::Speed => speed_at((width, height), (f.Width, f.Height)),
+         };
+         let from = D3D12_TEXTURE_COPY_LOCATION {
+             // SAFETY: a borrowed pointer the location never releases.
+@@ -1060,7 +1456,7 @@ mod copy {
+             assert_eq!(panel_scale(), 100);
+             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
+                 ask_panel_scale(asked);
+-                let [menu, corner, banner] = PLACES.map(output);
++                let [menu, corner, banner, _, _] = PLACES.map(output);
+                 assert_eq!(corner.panel_percent, Some(kept));
+                 assert_eq!(corner == original[1], kept == 100);
+                 assert_eq!(menu, original[0]);
+diff --git a/crates/larp-gpu/src/overlay/canvas.rs b/crates/larp-gpu/src/overlay/canvas.rs
+new file mode 100644
+index 0000000..65dbc30
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/canvas.rs
+@@ -0,0 +1,468 @@
++//! A picture drawn with Windows' own text drawing (GDI, anti-aliased), for the Evail menu
++//! ([`super::list`]). Ported from Darner's `darner-gpu/src/host/font.rs` (GPL-3.0-or-later,
++//! as larp): its canvas, its rounded boxes and shades, and its colours, so that the menu looks
++//! like Darner's settings menu. Only what the menu uses is here.
++
++use std::ffi::c_void;
++
++/// A colour (sRGB, 0 to 255 each).
++pub(super) type Rgb = (u8, u8, u8);
++
++/// Darner's colours.
++pub(super) mod theme {
++    use super::Rgb;
++    pub const BG: Rgb = (17, 13, 28);
++    pub const BORDER: Rgb = (58, 43, 82);
++    pub const ROW_HI: Rgb = (35, 26, 56);
++    pub const PINK: Rgb = (255, 79, 163);
++    pub const CYAN: Rgb = (92, 235, 255);
++    pub const AMBER: Rgb = (255, 184, 92);
++    pub const TEXT: Rgb = (232, 226, 244);
++    pub const LABEL: Rgb = (198, 190, 218);
++    pub const MUTED: Rgb = (146, 136, 172);
++    pub const SHADOW: Rgb = (5, 3, 10);
++}
++
++/// The menu's face (Windows' own; Tahoma where it is missing) and the face of key caps.
++const UI: &str = "Bahnschrift";
++const UI_STAND_IN: &str = "Tahoma";
++const MONO: &str = "Consolas";
++
++#[repr(C)]
++struct BitmapInfoHeader {
++    size: u32,
++    width: i32,
++    height: i32,
++    planes: u16,
++    bit_count: u16,
++    compression: u32,
++    size_image: u32,
++    x_pels_per_meter: i32,
++    y_pels_per_meter: i32,
++    clr_used: u32,
++    clr_important: u32,
++}
++
++#[repr(C)]
++struct BitmapInfo {
++    header: BitmapInfoHeader,
++    colors: [u32; 1],
++}
++
++#[repr(C)]
++struct GdiSize {
++    cx: i32,
++    cy: i32,
++}
++
++#[link(name = "gdi32")]
++unsafe extern "system" {
++    fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
++    fn DeleteDC(hdc: *mut c_void) -> i32;
++    fn CreateDIBSection(hdc: *mut c_void, info: *const BitmapInfo, usage: u32, bits: *mut *mut c_void, section: *mut c_void, offset: u32) -> *mut c_void;
++    fn SelectObject(hdc: *mut c_void, object: *mut c_void) -> *mut c_void;
++    fn DeleteObject(object: *mut c_void) -> i32;
++    #[allow(clippy::too_many_arguments)]
++    fn CreateFontW(
++        height: i32,
++        width: i32,
++        escapement: i32,
++        orientation: i32,
++        weight: i32,
++        italic: u32,
++        underline: u32,
++        strikeout: u32,
++        charset: u32,
++        out_precision: u32,
++        clip_precision: u32,
++        quality: u32,
++        pitch_and_family: u32,
++        face: *const u16,
++    ) -> *mut c_void;
++    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
++    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
++    fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
++    fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
++    fn GetTextExtentExPointW(hdc: *mut c_void, text: *const u16, count: i32, room: i32, fit: *mut i32, widths: *mut i32, size: *mut GdiSize) -> i32;
++    fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
++    fn GdiFlush() -> i32;
++}
++
++const TRANSPARENT: i32 = 1;
++const ANTIALIASED_QUALITY: u32 = 4;
++const FW_NORMAL: i32 = 400;
++const FW_BOLD: i32 = 700;
++/// The smallest text drawn, in pixels.
++const SMALLEST: u32 = 8;
++
++fn wide(text: &str) -> Vec<u16> {
++    text.encode_utf16().chain([0]).collect()
++}
++
++/// The first of `families` this PC has (asked once each).
++fn face_name(mono: bool) -> &'static [u16] {
++    use std::sync::OnceLock;
++    static UI_FACE: OnceLock<Vec<u16>> = OnceLock::new();
++    static MONO_FACE: OnceLock<Vec<u16>> = OnceLock::new();
++    let (cell, families): (&OnceLock<Vec<u16>>, &[&str]) =
++        if mono { (&MONO_FACE, &[MONO, "Courier New"]) } else { (&UI_FACE, &[UI, UI_STAND_IN]) };
++    cell.get_or_init(|| {
++        for name in families {
++            let want = wide(name);
++            // SAFETY: a device context and a font of our own, deleted before returning.
++            let got = unsafe {
++                let dc = CreateCompatibleDC(std::ptr::null_mut());
++                let font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, 0, 0, 0, ANTIALIASED_QUALITY, 0, want.as_ptr());
++                let mut buf = [0u16; 64];
++                let mut n = 0;
++                if !dc.is_null() && !font.is_null() {
++                    let old = SelectObject(dc, font);
++                    n = GetTextFaceW(dc, buf.len() as i32, buf.as_mut_ptr());
++                    SelectObject(dc, old);
++                }
++                if !font.is_null() {
++                    DeleteObject(font);
++                }
++                if !dc.is_null() {
++                    DeleteDC(dc);
++                }
++                String::from_utf16_lossy(&buf[..(n.max(1) as usize - 1).min(buf.len())])
++            };
++            if got.eq_ignore_ascii_case(name) {
++                return want;
++            }
++        }
++        wide(families[families.len() - 1])
++    })
++}
++
++fn colorref((r, g, b): Rgb) -> u32 {
++    u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
++}
++
++/// A text as it is drawn: its height in pixels, bold or not, the menu's face or key caps'.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Face {
++    pub(super) px: u32,
++    pub(super) bold: bool,
++    pub(super) mono: bool,
++}
++
++impl Face {
++    pub(super) fn ui(px: f32, bold: bool) -> Face {
++        Face { px: (px.round() as u32).max(SMALLEST), bold, mono: false }
++    }
++
++    pub(super) fn mono(px: f32, bold: bool) -> Face {
++        Face { px: (px.round() as u32).max(SMALLEST), bold, mono: true }
++    }
++}
++
++/// `a` running into `b` by `t` (0 to 1).
++pub(super) fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
++    let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t.clamp(0.0, 1.0)).round() as u8;
++    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
++}
++
++/// `colour` laid over the pixel `px` (blue, green, red, unused) by `alpha`.
++fn over(px: &mut [u8], colour: Rgb, alpha: f32) {
++    let a = alpha.clamp(0.0, 1.0);
++    if a <= 0.0 {
++        return;
++    }
++    let m = |old: u8, new: u8| (f32::from(old) + (f32::from(new) - f32::from(old)) * a).round() as u8;
++    px[0] = m(px[0], colour.2);
++    px[1] = m(px[1], colour.1);
++    px[2] = m(px[2], colour.0);
++    px[3] = 0xFF;
++}
++
++/// A picture in memory that GDI draws into: 32 bits a pixel (blue, green, red, unused), the top
++/// row first.
++pub(super) struct Canvas {
++    hdc: *mut c_void,
++    bitmap: *mut c_void,
++    old_bitmap: *mut c_void,
++    bits: *mut u8,
++    pub(super) width: u32,
++    pub(super) height: u32,
++}
++
++impl Canvas {
++    pub(super) fn new(width: u32, height: u32) -> Option<Canvas> {
++        if width == 0 || height == 0 {
++            return None;
++        }
++        // SAFETY: a device context and a bitmap of our own, freed in `drop`; the bitmap's memory
++        // is `width * height * 4` bytes for as long as the bitmap lives.
++        unsafe {
++            let hdc = CreateCompatibleDC(std::ptr::null_mut());
++            if hdc.is_null() {
++                return None;
++            }
++            let info = BitmapInfo {
++                header: BitmapInfoHeader {
++                    size: std::mem::size_of::<BitmapInfoHeader>() as u32,
++                    width: width as i32,
++                    height: -(height as i32),
++                    planes: 1,
++                    bit_count: 32,
++                    compression: 0,
++                    size_image: 0,
++                    x_pels_per_meter: 0,
++                    y_pels_per_meter: 0,
++                    clr_used: 0,
++                    clr_important: 0,
++                },
++                colors: [0],
++            };
++            let mut bits: *mut c_void = std::ptr::null_mut();
++            let bitmap = CreateDIBSection(hdc, &info, 0, &mut bits, std::ptr::null_mut(), 0);
++            if bitmap.is_null() || bits.is_null() {
++                DeleteDC(hdc);
++                return None;
++            }
++            let old_bitmap = SelectObject(hdc, bitmap);
++            SetBkMode(hdc, TRANSPARENT);
++            Some(Canvas { hdc, bitmap, old_bitmap, bits: bits.cast::<u8>(), width, height })
++        }
++    }
++
++    fn pixels(&self) -> &[u8] {
++        // SAFETY: the bitmap's memory (`new`); GDI has finished what it was asked to draw.
++        unsafe {
++            GdiFlush();
++            std::slice::from_raw_parts(self.bits, self.width as usize * self.height as usize * 4)
++        }
++    }
++
++    fn pixels_mut(&mut self) -> &mut [u8] {
++        // SAFETY: as `pixels`, and ours alone.
++        unsafe {
++            GdiFlush();
++            std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize * 4)
++        }
++    }
++
++    /// The picture as RGB, the top row first.
++    pub(super) fn rgb(&self) -> Vec<[u8; 3]> {
++        self.pixels().chunks_exact(4).map(|p| [p[2], p[1], p[0]]).collect()
++    }
++
++    pub(super) fn clear(&mut self, (r, g, b): Rgb) {
++        let px = [b, g, r, 0xFF];
++        for chunk in self.pixels_mut().chunks_exact_mut(4) {
++            chunk.copy_from_slice(&px);
++        }
++    }
++
++    /// Fills the pixels from `(x0, y0)` to before `(x1, y1)`.
++    pub(super) fn fill_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, (r, g, b): Rgb) {
++        let (x0, x1) = (x0.min(self.width), x1.min(self.width));
++        let (y0, y1) = (y0.min(self.height), y1.min(self.height));
++        if x0 >= x1 || y0 >= y1 {
++            return;
++        }
++        let w = self.width as usize;
++        let px = [b, g, r, 0xFF];
++        let buf = self.pixels_mut();
++        for y in y0..y1 {
++            let row = y as usize * w * 4;
++            for chunk in buf[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact_mut(4) {
++                chunk.copy_from_slice(&px);
++            }
++        }
++    }
++
++    /// A border `thickness` wide round the picture.
++    pub(super) fn stroke_border(&mut self, thickness: u32, col: Rgb) {
++        let t = thickness.max(1);
++        let (w, h) = (self.width, self.height);
++        self.fill_rect(0, 0, w, t, col);
++        self.fill_rect(0, h.saturating_sub(t), w, h, col);
++        self.fill_rect(0, 0, t, h, col);
++        self.fill_rect(w.saturating_sub(t), 0, w, h, col);
++    }
++
++    /// The pixels from `x0` to `x1` and `y0` to `y1` (fractions count as far as covered), in a
++    /// colour running from `left` to `right` across them, over what is there by `alpha_left` to
++    /// `alpha_right`.
++    pub(super) fn shade(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), left: Rgb, right: Rgb, alpha_left: f32, alpha_right: f32) {
++        let (w, h) = (self.width as i32, self.height as i32);
++        let span = (x1 - x0).max(1.0);
++        let buf = self.pixels_mut();
++        for py in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
++            let cover_y = ((py + 1) as f32).min(y1) - (py as f32).max(y0);
++            for px in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
++                let cover_x = ((px + 1) as f32).min(x1) - (px as f32).max(x0);
++                let t = ((px as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
++                let alpha = (alpha_left + (alpha_right - alpha_left) * t) * cover_x.clamp(0.0, 1.0) * cover_y.clamp(0.0, 1.0);
++                let at = (py * w + px) as usize * 4;
++                over(&mut buf[at..at + 4], mix(left, right, t), alpha);
++            }
++        }
++    }
++
++    /// A rectangle with rounded corners and smoothed edges, filled with a colour running from
++    /// `left` to `right` (or only its outline, `line` wide), over what is there by `alpha`.
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn round_rect(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), radius: f32, left: Rgb, right: Rgb, alpha: f32, line: Option<f32>) {
++        let (w, h) = (self.width as i32, self.height as i32);
++        let r = radius.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
++        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
++        let (hx, hy) = ((x1 - x0) / 2.0 - r, (y1 - y0) / 2.0 - r);
++        let span = (x1 - x0).max(1.0);
++        let buf = self.pixels_mut();
++        for py in ((y0.floor() as i32) - 1).max(0)..((y1.ceil() as i32) + 1).min(h) {
++            for px in ((x0.floor() as i32) - 1).max(0)..((x1.ceil() as i32) + 1).min(w) {
++                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
++                let qx = (fx - cx).abs() - hx;
++                let qy = (fy - cy).abs() - hy;
++                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
++                let inside = (0.5 - outside).clamp(0.0, 1.0);
++                let cover = match line {
++                    None => inside,
++                    Some(l) => inside * (0.5 + outside + l).clamp(0.0, 1.0),
++                };
++                if cover > 0.0 {
++                    let t = ((fx - x0) / span).clamp(0.0, 1.0);
++                    let at = (py * w + px) as usize * 4;
++                    over(&mut buf[at..at + 4], mix(left, right, t), cover * alpha);
++                }
++            }
++        }
++    }
++
++    /// Runs `drawn` with `face` picked into the picture's device context.
++    fn with_face<R>(&mut self, face: Face, drawn: impl FnOnce(*mut c_void) -> R) -> R {
++        let name = face_name(face.mono);
++        // SAFETY: a font of our own, picked for the call and deleted after it; `name` is a
++        // terminated string that outlives the call.
++        unsafe {
++            let font = CreateFontW(
++                -(face.px as i32),
++                0,
++                0,
++                0,
++                if face.bold { FW_BOLD } else { FW_NORMAL },
++                0,
++                0,
++                0,
++                0,
++                0,
++                0,
++                ANTIALIASED_QUALITY,
++                0,
++                name.as_ptr(),
++            );
++            let old = if font.is_null() { std::ptr::null_mut() } else { SelectObject(self.hdc, font) };
++            let out = drawn(self.hdc);
++            if !font.is_null() {
++                SelectObject(self.hdc, old);
++                DeleteObject(font);
++            }
++            out
++        }
++    }
++
++    /// How wide and how high `text` is in `face`, in pixels.
++    pub(super) fn text_size(&mut self, text: &str, face: Face) -> (i32, i32) {
++        let utf16: Vec<u16> = if text.is_empty() { "Hg".encode_utf16().collect() } else { text.encode_utf16().collect() };
++        let size = self.with_face(face, |hdc| {
++            let mut size = GdiSize { cx: 0, cy: 0 };
++            // SAFETY: `utf16` holds the characters counted; room for the answer.
++            unsafe { GetTextExtentPoint32W(hdc, utf16.as_ptr(), utf16.len() as i32, &mut size) };
++            (size.cx, size.cy)
++        });
++        if text.is_empty() { (0, size.1) } else { size }
++    }
++
++    /// As much of `text` from its start as is at most `room` pixels wide in `face` ("…" ending
++    /// it when cut).
++    pub(super) fn fitted(&mut self, text: &str, face: Face, room: i32) -> String {
++        if text.is_empty() || room <= 0 {
++            return String::new();
++        }
++        if self.text_size(text, face).0 <= room {
++            return text.to_owned();
++        }
++        let ell = self.text_size("…", face).0;
++        let utf16: Vec<u16> = text.encode_utf16().collect();
++        let fit = self.with_face(face, |hdc| {
++            let mut fit = 0;
++            let mut size = GdiSize { cx: 0, cy: 0 };
++            // SAFETY: `utf16` holds the characters counted; both outputs have room.
++            unsafe {
++                GetTextExtentExPointW(hdc, utf16.as_ptr(), utf16.len() as i32, (room - ell).max(0), &mut fit, std::ptr::null_mut(), &mut size);
++            }
++            fit.max(0) as usize
++        });
++        let mut left = fit;
++        let end = text
++            .char_indices()
++            .find_map(|(at, c)| {
++                let units = c.len_utf16();
++                if units > left {
++                    return Some(at);
++                }
++                left -= units;
++                None
++            })
++            .unwrap_or(text.len());
++        format!("{}…", text[..end].trim_end())
++    }
++
++    /// The picture's bytes (blue, green, red, unused), the top row first.
++    pub(super) fn bgra(&self) -> &[u8] {
++        self.pixels()
++    }
++
++    /// Draws `text` in white with its top left corner at (`left`, `top`), no shadow: on a black
++    /// picture, a pixel's green is how much of it the text covers (the speedometer's mask).
++    pub(super) fn text_plain(&mut self, left: i32, top: i32, text: &str, face: Face) {
++        if text.is_empty() {
++            return;
++        }
++        let utf16: Vec<u16> = text.encode_utf16().collect();
++        self.with_face(face, |hdc| {
++            // SAFETY: `utf16` holds the characters counted; GDI clips to the picture.
++            unsafe {
++                SetTextColor(hdc, colorref((255, 255, 255)));
++                TextOutW(hdc, left, top, utf16.as_ptr(), utf16.len() as i32);
++            }
++        });
++    }
++
++    /// Draws `text` with its middle at height `mid`, its left edge (or, with `from_right`, its
++    /// right edge) at `x`, over a shadow one pixel down and right. How wide it is.
++    pub(super) fn text_mid(&mut self, x: i32, mid: i32, text: &str, face: Face, color: Rgb, from_right: bool) -> i32 {
++        if text.is_empty() {
++            return 0;
++        }
++        let (w, h) = self.text_size(text, face);
++        let left = if from_right { x - w } else { x };
++        let top = mid - h / 2;
++        let utf16: Vec<u16> = text.encode_utf16().collect();
++        self.with_face(face, |hdc| {
++            // SAFETY: `utf16` holds the characters counted; GDI clips to the picture.
++            unsafe {
++                SetTextColor(hdc, colorref(theme::SHADOW));
++                TextOutW(hdc, left + 1, top + 1, utf16.as_ptr(), utf16.len() as i32);
++                SetTextColor(hdc, colorref(color));
++                TextOutW(hdc, left, top, utf16.as_ptr(), utf16.len() as i32);
++            }
++        });
++        w
++    }
++}
++
++impl Drop for Canvas {
++    fn drop(&mut self) {
++        // SAFETY: the objects `new` made, given back in the order they were taken.
++        unsafe {
++            SelectObject(self.hdc, self.old_bitmap);
++            DeleteObject(self.bitmap);
++            DeleteDC(self.hdc);
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/overlay/gauge.rs b/crates/larp-gpu/src/overlay/gauge.rs
+new file mode 100644
+index 0000000..fe11368
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/gauge.rs
+@@ -0,0 +1,1284 @@
++//! Evail's speedometer, second version (2026-12-14; styled like the map, only in vehicles, a
++//! different dial for each kind of vehicle, with the gear).
++//!
++//! A gauge for what the player drives, in the minimap's look: a dark see-through plate with
++//! round corners and a thin light frame, blended over the frame by its alpha (`overlay::blend`).
++//! Cars get a dial scaled to the car's own top speed and coloured by its class, with the gear
++//! (D, R, or the number when the game tells it); motorcycles a speed number and a segment bar;
++//! bicycles a small plate; boats and jet skis knots, km/h and a compass tape like the game's own;
++//! helicopters and planes knots, height above the ground, climb and the compass.
++//! Drawn on the processor at the output's size (1440p is the design size), once per change.
++
++use std::f32::consts::PI;
++
++use super::canvas::{Canvas, Face};
++
++/// What the trainer reported (`larp_hle`'s Evail bridge reads it off the shared page), rounded
++/// to what the gauge shows, so equal readings draw nothing new.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Gauge {
++    /// zrox `speedo::Kind` (0 from a trainer before the kinds: a car).
++    pub kind: u32,
++    pub kmh: u32,
++    /// The vehicle's top speed, km/h (0 if unknown).
++    pub top_kmh: u32,
++    /// Metres above the ground, if known.
++    pub height_m: Option<i32>,
++    /// Metres above the sea.
++    pub altitude_m: i32,
++    /// Vertical speed in tenths of m/s.
++    pub climb_dm: i32,
++    /// Compass bearing, whole degrees.
++    pub heading: u16,
++    /// -1 reverse, 0 neutral, 1.. the gear, if the game tells it.
++    pub gear: Option<i32>,
++    /// The engine's speed in rpm, if the game tells it (cars: the rev strip under the dial).
++    pub rpm: Option<u32>,
++    /// The engine's redline in rpm (0 if unknown).
++    pub redline: u32,
++    /// zrox `speedo` flag bits.
++    pub flags: u32,
++    pub name: String,
++    /// The vehicle's functions and the player's keys for them, shown above the gauge (empty: none).
++    pub keys: Vec<Hint>,
++}
++
++/// One function in the key panel: its keys (vodka's key names, as `bindings.ini` writes them),
++/// its icon (`icon`'s names: lights, highbeam, hazard, windows, trunk, hood, engine, lock, siren,
++/// horn, radio, map, turn, gear...), whether it is on (None: not known) and what it does.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Hint {
++    pub keys: Vec<String>,
++    pub icon: String,
++    pub on: Option<bool>,
++    pub label: String,
++}
++
++pub const ENGINE_ON: u32 = 1;
++pub const REVERSING: u32 = 8;
++/// The trainer asks for the key panel (Evail's Vehicle -> Key hints).
++pub const KEY_HINTS: u32 = 16;
++/// The speed in mph, not km/h (Evail Speedometer's Units row, 2026-12-15).
++pub const MPH: u32 = 32;
++
++/// A gauge drawn: RGBA with straight alpha, rows top to bottom.
++pub struct Rgba {
++    pub width: u32,
++    pub height: u32,
++    pub pixels: Vec<[u8; 4]>,
++}
++
++type Col = [f32; 3];
++
++const fn rgb(r: u8, g: u8, b: u8) -> Col {
++    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
++}
++
++// The minimap's look at night (2026-12-15, darker and more see-through,
++// like the map): dark smoked glass, light ink on it; keycaps and badges stay light with dark ink.
++const PAPER: Col = rgb(255, 255, 255);
++const INK: Col = rgb(240, 243, 248);
++const INK_SOFT: Col = rgb(172, 180, 196);
++/// Ink on the light things (keycaps, badges, the needle's pin).
++const DARK: Col = rgb(26, 30, 40);
++const RED: Col = rgb(232, 64, 76);
++const AMBER: Col = rgb(255, 186, 84);
++
++fn mix(a: Col, b: Col, t: f32) -> Col {
++    let t = t.clamp(0.0, 1.0);
++    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
++}
++
++/// The gauge's family and its two accent colours (start and end of its fill).
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Family {
++    Car,
++    Motorcycle,
++    Bicycle,
++    Boat,
++    Aircraft,
++}
++
++fn style(kind: u32) -> (Family, &'static str, Col, Col) {
++    match kind {
++        2 => (Family::Car, "SUPERCAR", rgb(255, 60, 150), rgb(255, 172, 72)),
++        3 => (Family::Car, "SPORTS CAR", rgb(255, 72, 72), rgb(255, 204, 92)),
++        4 => (Family::Car, "MUSCLE CAR", rgb(255, 128, 40), rgb(255, 222, 104)),
++        5 => (Family::Car, "SUV", rgb(70, 186, 255), rgb(140, 255, 220)),
++        6 => (Family::Car, "OFF-ROAD", rgb(128, 214, 70), rgb(236, 236, 112)),
++        7 => (Family::Car, "COMPACT", rgb(90, 226, 255), rgb(196, 146, 255)),
++        8 => (Family::Car, "COMMERCIAL", rgb(255, 184, 48), rgb(255, 236, 150)),
++        9 => (Family::Car, "EMERGENCY", rgb(64, 126, 255), rgb(255, 64, 96)),
++        10 => (Family::Car, "MILITARY", rgb(150, 172, 92), rgb(222, 212, 152)),
++        11 => (Family::Motorcycle, "MOTORCYCLE", rgb(255, 92, 60), rgb(255, 212, 82)),
++        12 => (Family::Bicycle, "BICYCLE", rgb(116, 228, 140), rgb(222, 255, 172)),
++        13 => (Family::Boat, "BOAT", rgb(40, 198, 230), rgb(140, 255, 222)),
++        14 => (Family::Boat, "JET SKI", rgb(40, 198, 230), rgb(196, 140, 255)),
++        15 => (Family::Aircraft, "HELICOPTER", rgb(100, 170, 255), rgb(212, 236, 255)),
++        16 => (Family::Aircraft, "PLANE", rgb(100, 170, 255), rgb(255, 214, 140)),
++        _ => (Family::Car, "CAR", rgb(110, 190, 255), rgb(226, 236, 255)),
++    }
++}
++
++/// A picture with premultiplied alpha that shapes are laid over.
++#[derive(Clone)]
++struct Layer {
++    w: i32,
++    h: i32,
++    px: Vec<[f32; 4]>,
++}
++
++fn cover(d: f32) -> f32 {
++    (0.5 - d).clamp(0.0, 1.0)
++}
++
++impl Layer {
++    fn new(w: u32, h: u32) -> Layer {
++        Layer { w: w as i32, h: h as i32, px: vec![[0.0; 4]; (w * h) as usize] }
++    }
++
++    fn put(&mut self, x: i32, y: i32, c: Col, a: f32) {
++        if a <= 0.0 || x < 0 || y < 0 || x >= self.w || y >= self.h {
++            return;
++        }
++        let a = a.min(1.0);
++        let p = &mut self.px[(y * self.w + x) as usize];
++        for i in 0..3 {
++            p[i] = c[i] * a + p[i] * (1.0 - a);
++        }
++        p[3] = a + p[3] * (1.0 - a);
++    }
++
++    /// The pixels from (x0, y0) to (x1, y1), one margin wider, with their centres.
++    fn each(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), mut f: impl FnMut(f32, f32) -> Option<(Col, f32)>) {
++        for y in ((y0.floor() as i32) - 1).max(0)..((y1.ceil() as i32) + 1).min(self.h) {
++            for x in ((x0.floor() as i32) - 1).max(0)..((x1.ceil() as i32) + 1).min(self.w) {
++                if let Some((c, a)) = f(x as f32 + 0.5, y as f32 + 0.5) {
++                    self.put(x, y, c, a);
++                }
++            }
++        }
++    }
++
++    /// A rectangle with round corners, filled by `fill(t)` (t from top to bottom), or only its
++    /// outline `line` wide.
++    fn round_rect(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), r: f32, line: Option<f32>, fill: impl Fn(f32) -> (Col, f32)) {
++        let r = r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
++        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
++        let (hx, hy) = ((x1 - x0) / 2.0 - r, (y1 - y0) / 2.0 - r);
++        self.each((x0, y0, x1, y1), |fx, fy| {
++            let qx = (fx - cx).abs() - hx;
++            let qy = (fy - cy).abs() - hy;
++            let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
++            let c = match line {
++                None => cover(out),
++                Some(l) => cover(out) * cover(-out - l),
++            };
++            (c > 0.0).then(|| {
++                let (col, a) = fill(((fy - y0) / (y1 - y0)).clamp(0.0, 1.0));
++                (col, a * c)
++            })
++        });
++    }
++
++    /// A ring `thick` wide at radius `r` from angle `from` running `span` degrees clockwise (0 =
++    /// right, 90 = down), coloured by `col(t)` along it.
++    #[allow(clippy::too_many_arguments)]
++    fn arc(&mut self, (cx, cy): (f32, f32), r: f32, thick: f32, from: f32, span: f32, a: f32, col: impl Fn(f32) -> Col) {
++        if span <= 0.0 {
++            return;
++        }
++        let o = r + thick;
++        self.each((cx - o, cy - o, cx + o, cy + o), |fx, fy| {
++            let (dx, dy) = (fx - cx, fy - cy);
++            let len = (dx * dx + dy * dy).sqrt();
++            let cr = cover((len - r).abs() - thick / 2.0);
++            if cr <= 0.0 {
++                return None;
++            }
++            let ang = dy.atan2(dx).to_degrees();
++            let rel = (ang - from).rem_euclid(360.0);
++            let per_deg = len * PI / 180.0;
++            let ca = if rel <= span {
++                cover(-(span - rel) * per_deg).min(cover(-rel * per_deg))
++            } else {
++                cover((rel - span) * per_deg).max(cover((360.0 - rel) * per_deg))
++            };
++            let t = (rel / span).clamp(0.0, 1.0);
++            (ca > 0.0).then(|| (col(t), a * cr * ca))
++        });
++    }
++
++    fn line(&mut self, (x0, y0): (f32, f32), (x1, y1): (f32, f32), w: f32, c: Col, a: f32) {
++        let (dx, dy) = (x1 - x0, y1 - y0);
++        let ll = (dx * dx + dy * dy).max(1e-6);
++        self.each((x0.min(x1) - w, y0.min(y1) - w, x0.max(x1) + w, y0.max(y1) + w), |fx, fy| {
++            let t = (((fx - x0) * dx + (fy - y0) * dy) / ll).clamp(0.0, 1.0);
++            let (px, py) = (x0 + dx * t - fx, y0 + dy * t - fy);
++            let cv = cover((px * px + py * py).sqrt() - w / 2.0);
++            (cv > 0.0).then_some((c, a * cv))
++        });
++    }
++
++    fn circle(&mut self, (cx, cy): (f32, f32), r: f32, c: Col, a: f32) {
++        self.each((cx - r, cy - r, cx + r, cy + r), |fx, fy| {
++            let cv = cover(((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - r);
++            (cv > 0.0).then_some((c, a * cv))
++        });
++    }
++
++    /// A convex polygon (points in order), 4 x 4 samples a pixel.
++    fn poly(&mut self, pts: &[(f32, f32)], c: Col, a: f32) {
++        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
++        for &(x, y) in pts {
++            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
++        }
++        let n = pts.len();
++        let inside = |x: f32, y: f32| {
++            let mut sign = 0.0f32;
++            for i in 0..n {
++                let (ax, ay) = pts[i];
++                let (bx, by) = pts[(i + 1) % n];
++                let cr = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
++                if cr != 0.0 {
++                    if sign == 0.0 {
++                        sign = cr.signum();
++                    } else if cr.signum() != sign {
++                        return false;
++                    }
++                }
++            }
++            true
++        };
++        self.each((x0, y0, x1, y1), |fx, fy| {
++            let mut hit = 0;
++            for sy in 0..4 {
++                for sx in 0..4 {
++                    if inside(fx - 0.5 + (sx as f32 + 0.5) / 4.0, fy - 0.5 + (sy as f32 + 0.5) / 4.0) {
++                        hit += 1;
++                    }
++                }
++            }
++            (hit > 0).then(|| (c, a * hit as f32 / 16.0))
++        });
++    }
++
++    fn rgba8(&self) -> Vec<[u8; 4]> {
++        self.px
++            .iter()
++            .map(|p| {
++                if p[3] <= 0.0 {
++                    return [0, 0, 0, 0];
++                }
++                let u = |v: f32| ((v / p[3]).clamp(0.0, 1.0) * 255.0).round() as u8;
++                [u(p[0]), u(p[1]), u(p[2]), (p[3].clamp(0.0, 1.0) * 255.0).round() as u8]
++            })
++            .collect()
++    }
++}
++
++/// Text: GDI draws it white on black into `cv` (the gauge's size), whose coverage then lays the
++/// colour over the layer.
++struct Pen {
++    cv: Canvas,
++}
++
++impl Pen {
++    /// `s` with its middle at height `mid`, at `x` by `align` (0 left edge, 0.5 middle, 1 right
++    /// edge). How wide it is.
++    #[allow(clippy::too_many_arguments)]
++    fn text(&mut self, l: &mut Layer, s: &str, face: Face, x: f32, mid: f32, align: f32, c: Col, a: f32) -> f32 {
++        if s.is_empty() || a <= 0.0 {
++            return 0.0;
++        }
++        let (tw, th) = self.cv.text_size(s, face);
++        let left = (x - tw as f32 * align).round() as i32;
++        let top = (mid - th as f32 / 2.0).round() as i32;
++        let (w, h) = (self.cv.width as i32, self.cv.height as i32);
++        let (bx0, by0) = (left.max(0), top.max(0));
++        let (bx1, by1) = ((left + tw + 2).min(w), (top + th + 2).min(h));
++        if bx0 >= bx1 || by0 >= by1 {
++            return tw as f32;
++        }
++        self.cv.fill_rect(bx0 as u32, by0 as u32, bx1 as u32, by1 as u32, (0, 0, 0));
++        self.cv.text_plain(left, top, s, face);
++        let px = self.cv.bgra();
++        for y in by0..by1 {
++            for x in bx0..bx1 {
++                let cv = f32::from(px[((y * w + x) * 4 + 1) as usize]) / 255.0;
++                if cv > 0.0 {
++                    l.put(x, y, c, cv * a);
++                }
++            }
++        }
++        tw as f32
++    }
++
++    fn fitted(&mut self, s: &str, face: Face, room: f32) -> String {
++        self.cv.fitted(s, face, room as i32)
++    }
++}
++
++/// The gap between the key panel and the gauge under it (at 1440p). On 2026-12-15 in the morning
++/// the panel was lifted 510 px, clear of the game's corner card;
++/// later the same day that was found far too high, so it sits just above the gauge again. While the game's vehicle card is open
++/// (Left held) the whole picture is hidden (gameinput `evail.rs`).
++const PANEL_GAP: f32 = 10.0;
++
++/// Draws the gauge for `g` at an output `out_h` pixels high, with its key panel above it when it
++/// has keys (`PANEL_GAP` between them, see-through).
++pub fn render(g: &Gauge, out_h: u32) -> Option<Rgba> {
++    let k = (out_h as f32 / 1440.0).clamp(0.5, 3.0);
++    let gauge = draw_gauge(g, k)?;
++    if g.keys.is_empty() {
++        return Some(Rgba { width: gauge.w as u32, height: gauge.h as u32, pixels: gauge.rgba8() });
++    }
++    let panel = key_panel(&g.keys, gauge.w as u32, k)?;
++    let gap = (PANEL_GAP * k).round() as i32;
++    let mut out = Layer::new(gauge.w as u32, (panel.h + gap + gauge.h) as u32);
++    let at = ((panel.h + gap) * gauge.w) as usize;
++    out.px[..panel.px.len()].copy_from_slice(&panel.px);
++    out.px[at..at + gauge.px.len()].copy_from_slice(&gauge.px);
++    Some(Rgba { width: out.w as u32, height: out.h as u32, pixels: out.rgba8() })
++}
++
++/// The key panel for `keys`, `w` wide: drawn once and kept while the keys and size stay (the gauge
++/// changes ten times a second, the keys only with the vehicle).
++fn key_panel(keys: &[Hint], w: u32, k: f32) -> Option<Layer> {
++    type Kept = Option<(Vec<Hint>, u32, u32, Layer)>;
++    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
++    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((h, kw, kk, layer)) = kept.as_ref()
++        && h == keys
++        && *kw == w
++        && *kk == k.to_bits()
++    {
++        return Some(layer.clone());
++    }
++    let layer = draw_keys(keys, w, k)?;
++    *kept = Some((keys.to_vec(), w, k.to_bits(), layer.clone()));
++    Some(layer)
++}
++
++/// A key's name as a keycap shows it.
++fn cap_text(key: &str) -> &str {
++    match key {
++        "Mouse1" => "LMB",
++        "Mouse2" => "RMB",
++        "Mouse3" => "MMB",
++        "Mouse4" => "M4",
++        "Mouse5" => "M5",
++        "CapsLock" => "Caps",
++        "Backspace" => "Bksp",
++        "LShift" | "RShift" => "Shift",
++        "LCtrl" | "RCtrl" => "Ctrl",
++        "LAlt" | "RAlt" => "Alt",
++        other => other,
++    }
++}
++
++/// The panel of keys, `w` wide: for each function its icon in a round badge (lit in its colour
++/// while it is on, grey while off) and its keycap(s), in rows from the right like the gauge's
++/// corner.
++fn draw_keys(keys: &[Hint], w: u32, k: f32) -> Option<Layer> {
++    let wf = w as f32;
++    let cap_face = Face::ui(12.5 * k, true);
++    let (badge_r, cap_h, cap_min) = (14.0 * k, 22.0 * k, 24.0 * k);
++    let (pad_x, pad_y, row_h, gap) = (12.0 * k, 7.0 * k, 36.0 * k, 12.0 * k);
++    // Measure: each cell's keycaps, then the rows they fall in.
++    let mut measure = Canvas::new(8, 8)?;
++    let caps: Vec<Vec<f32>> = keys
++        .iter()
++        .map(|h| {
++            h.keys
++                .iter()
++                .map(|key| match key.as_str() {
++                    "Left" | "Right" | "Up" | "Down" => cap_min,
++                    other => (measure.text_size(cap_text(other), cap_face).0 as f32 + 11.0 * k).max(cap_min),
++                })
++                .collect()
++        })
++        .collect();
++    let cell_w = |c: &Vec<f32>| badge_r * 2.0 + 5.0 * k + c.iter().sum::<f32>() + 3.0 * k * c.len().saturating_sub(1) as f32;
++    let room = wf - pad_x * 2.0;
++    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
++    let mut used = 0.0;
++    for (i, c) in caps.iter().enumerate() {
++        let cw = cell_w(c);
++        let row = rows.last_mut()?;
++        if !row.is_empty() && used + gap + cw > room {
++            rows.push(vec![i]);
++            used = cw;
++        } else {
++            used += if row.is_empty() { cw } else { gap + cw };
++            row.push(i);
++        }
++    }
++    let h = (pad_y * 2.0 + row_h * rows.len() as f32).round() as u32;
++    let mut l = Layer::new(w, h);
++    let mut cv = Canvas::new(w, h)?;
++    cv.clear((0, 0, 0));
++    let mut pen = Pen { cv };
++    let hf = h as f32;
++    let plate = (0.5, 0.5, wf - 0.5, hf - 0.5);
++    glass(&mut l, plate, 16.0 * k, k);
++    for (r, row) in rows.iter().enumerate() {
++        let mid = pad_y + row_h * r as f32 + row_h / 2.0;
++        let total: f32 = row.iter().map(|&i| cell_w(&caps[i])).sum::<f32>() + gap * row.len().saturating_sub(1) as f32;
++        let mut x = wf - pad_x - total;
++        for &i in row {
++            let hint = &keys[i];
++            // The badge: lit in the function's colour while on.
++            // Off: dim glass with a faint light icon, so the lit ones stand out.
++            let off = rgb(60, 66, 80);
++            let (fill, alpha, ring, ink) = match hint.on {
++                Some(true) => (lit(&hint.icon), 1.0, (DARK, 0.85), DARK),
++                Some(false) => (off, 0.7, (INK, 0.3), mix(off, INK, 0.6)),
++                None => (PAPER, 0.95, (DARK, 0.85), DARK),
++            };
++            let bc = (x + badge_r, mid);
++            l.circle(bc, badge_r, fill, alpha);
++            l.arc(bc, badge_r - 0.8 * k, 1.6 * k, 0.0, 360.0, ring.1, |_| ring.0);
++            icon(&mut l, &hint.icon, bc, 17.0 * k, ink);
++            x += badge_r * 2.0 + 5.0 * k;
++            for (key, cw) in hint.keys.iter().zip(&caps[i]) {
++                let rect = (x, mid - cap_h / 2.0, x + cw, mid + cap_h / 2.0);
++                l.round_rect((rect.0, rect.1 + 2.0 * k, rect.2, rect.3 + 2.0 * k), 6.0 * k, None, |_| (DARK, 0.5));
++                l.round_rect(rect, 6.0 * k, None, |_| (PAPER, 0.92));
++                l.round_rect(rect, 6.0 * k, Some(1.5 * k), |_| (DARK, 0.85));
++                let kx = x + cw / 2.0;
++                let arrow = match key.as_str() {
++                    "Left" => Some(180.0f32),
++                    "Right" => Some(0.0),
++                    "Up" => Some(270.0),
++                    "Down" => Some(90.0),
++                    _ => None,
++                };
++                match arrow {
++                    Some(deg) => {
++                        let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
++                        let at = |f: f32, side: f32| (kx + c * f * k - s * side * k, mid + s * f * k + c * side * k);
++                        l.poly(&[at(5.5, 0.0), at(-4.0, 5.5), at(-4.0, -5.5)], DARK, 1.0);
++                    }
++                    None => {
++                        pen.text(&mut l, cap_text(key), cap_face, kx, mid, 0.5, DARK, 1.0);
++                    }
++                }
++                x += cw + 3.0 * k;
++            }
++            x += gap - 3.0 * k;
++        }
++    }
++    Some(l)
++}
++
++/// A function's colour while it is on.
++fn lit(icon: &str) -> Col {
++    match icon {
++        "highbeam" => rgb(120, 176, 255),
++        "hazard" | "siren" => rgb(255, 120, 110),
++        "indicator_left" | "indicator_right" => rgb(110, 220, 140),
++        "lock" => rgb(255, 196, 90),
++        _ => rgb(255, 220, 110),
++    }
++}
++
++/// The function icons of the key panel, in the minimap's look: ink line drawings `s` across,
++/// centred on `(cx, cy)`. Unknown names draw a dot.
++fn icon(l: &mut Layer, name: &str, (cx, cy): (f32, f32), s: f32, ink: Col) {
++    let r = s / 2.0;
++    let p = |x: f32, y: f32| (cx + x * r, cy + y * r);
++    let w = (s * 0.095).max(1.2);
++    let line = |l: &mut Layer, a: (f32, f32), b: (f32, f32)| l.line(p(a.0, a.1), p(b.0, b.1), w, ink, 1.0);
++    match name {
++        // A lamp (a D, flat side left) with its beams to the left: tilted down for the lights,
++        // straight for the high beams.
++        "lights" | "highbeam" => {
++            let (lx, ly) = p(0.05, 0.0);
++            l.line(p(0.05, -0.6), p(0.05, 0.6), w, ink, 1.0);
++            l.arc((lx, ly), 0.6 * r, w, 270.0, 180.0, 1.0, |_| ink);
++            let drop = if name == "lights" { 0.28 } else { 0.0 };
++            for y in [-0.45, 0.0, 0.45] {
++                line(l, (-0.2, y), (-0.85, y + drop));
++            }
++        }
++        // Two triangles, one inside the other.
++        "hazard" => {
++            let tri = |l: &mut Layer, k: f32| {
++                let (a, b, c) = ((0.0, -0.85 * k), (0.92 * k, 0.72 * k), (-0.92 * k, 0.72 * k));
++                line(l, a, b);
++                line(l, b, c);
++                line(l, c, a);
++            };
++            tri(l, 1.0);
++            tri(l, 0.45);
++        }
++        // An arrow each way.
++        "indicator_left" | "indicator_right" => {
++            let d = if name == "indicator_left" { -1.0 } else { 1.0 };
++            l.poly(&[p(0.85 * d, 0.0), p(0.05 * d, -0.75), p(0.05 * d, 0.75)], ink, 1.0);
++            l.poly(&[p(0.1 * d, -0.3), p(-0.8 * d, -0.3), p(-0.8 * d, 0.3), p(0.1 * d, 0.3)], ink, 1.0);
++        }
++        // A side window with an arrow down in it.
++        "windows" => {
++            let (a, b, c, d) = ((-0.85, 0.7), (-0.85, -0.1), (-0.1, -0.75), (0.85, -0.75));
++            line(l, a, b);
++            line(l, b, c);
++            line(l, c, d);
++            line(l, d, (0.85, 0.7));
++            line(l, (0.85, 0.7), a);
++            line(l, (0.1, -0.35), (0.1, 0.35));
++            l.poly(&[p(-0.2, 0.2), p(0.4, 0.2), p(0.1, 0.55)], ink, 1.0);
++        }
++        // A car seen from the side, the trunk's lid (or the hood) lifted.
++        "trunk" | "hood" => {
++            let m = if name == "trunk" { 1.0 } else { -1.0 };
++            line(l, (-0.95, 0.35), (0.95, 0.35));
++            line(l, (-0.95 * m, 0.35), (-0.95 * m, 0.0));
++            line(l, (-0.95 * m, 0.0), (-0.45 * m, 0.0));
++            line(l, (-0.45 * m, 0.0), (-0.2 * m, -0.4));
++            line(l, (-0.2 * m, -0.4), (0.35 * m, -0.4));
++            line(l, (0.35 * m, -0.4), (0.55 * m, 0.0));
++            line(l, (0.95 * m, 0.35), (0.95 * m, 0.1));
++            line(l, (0.55 * m, 0.0), (0.9 * m, -0.6));
++            for x in [-0.55, 0.55] {
++                l.circle(p(x, 0.42), 0.2 * r, ink, 1.0);
++            }
++        }
++        // The power sign.
++        "engine" => {
++            let (ox, oy) = p(0.0, 0.08);
++            l.arc((ox, oy), 0.7 * r, w, 300.0, 300.0, 1.0, |_| ink);
++            line(l, (0.0, -0.9), (0.0, -0.05));
++        }
++        // A padlock.
++        "lock" => {
++            l.round_rect((cx - 0.7 * r, cy - 0.1 * r, cx + 0.7 * r, cy + 0.85 * r), 0.15 * r, None, |_| (ink, 1.0));
++            let (ox, oy) = p(0.0, -0.3);
++            l.arc((ox, oy), 0.42 * r, w, 180.0, 180.0, 1.0, |_| ink);
++            line(l, (-0.42, -0.3), (-0.42, -0.1));
++            line(l, (0.42, -0.3), (0.42, -0.1));
++        }
++        // A beacon on its base, rays round it.
++        "siren" => {
++            let (ox, oy) = p(0.0, 0.35);
++            l.arc((ox, oy), 0.48 * r, w, 180.0, 180.0, 1.0, |_| ink);
++            line(l, (-0.75, 0.6), (0.75, 0.6));
++            line(l, (-0.48, 0.35), (-0.48, 0.6));
++            line(l, (0.48, 0.35), (0.48, 0.6));
++            line(l, (0.0, -0.45), (0.0, -0.85));
++            line(l, (-0.65, -0.3), (-0.9, -0.55));
++            line(l, (0.65, -0.3), (0.9, -0.55));
++        }
++        // A horn: a mouthpiece and its bell.
++        "horn" => {
++            l.poly(&[p(-0.85, -0.18), p(-0.2, -0.18), p(-0.2, 0.18), p(-0.85, 0.18)], ink, 1.0);
++            l.poly(&[p(-0.25, -0.18), p(0.6, -0.65), p(0.6, 0.65), p(-0.25, 0.18)], ink, 1.0);
++            line(l, (0.78, -0.35), (0.92, -0.5));
++            line(l, (0.82, 0.0), (0.98, 0.0));
++            line(l, (0.78, 0.35), (0.92, 0.5));
++        }
++        // A note.
++        "radio" => {
++            l.circle(p(-0.3, 0.5), 0.3 * r, ink, 1.0);
++            line(l, (-0.02, 0.5), (-0.02, -0.75));
++            l.poly(&[p(-0.02, -0.8), p(0.6, -0.55), p(0.6, -0.25), p(-0.02, -0.5)], ink, 1.0);
++        }
++        // A map folded in three.
++        "map" => {
++            let pts = [(-0.9, -0.6), (-0.3, -0.85), (0.3, -0.6), (0.9, -0.85), (0.9, 0.6), (0.3, 0.85), (-0.3, 0.6), (-0.9, 0.85)];
++            for i in 0..pts.len() {
++                line(l, pts[i], pts[(i + 1) % pts.len()]);
++            }
++            line(l, (-0.3, -0.85), (-0.3, 0.6));
++            line(l, (0.3, -0.6), (0.3, 0.85));
++        }
++        // Turning (yaw): a curved arrow each way.
++        "turn" => {
++            let (ox, oy) = p(0.0, 0.35);
++            l.arc((ox, oy), 0.75 * r, w, 200.0, 140.0, 1.0, |_| ink);
++            l.poly(&[p(-0.98, 0.1), p(-0.45, 0.02), p(-0.82, 0.48)], ink, 1.0);
++            l.poly(&[p(0.98, 0.1), p(0.45, 0.02), p(0.82, 0.48)], ink, 1.0);
++        }
++        // Landing gear: a wheel on its leg.
++        "gear" => {
++            line(l, (0.0, -0.9), (0.0, 0.1));
++            line(l, (-0.4, -0.9), (0.4, -0.9));
++            l.arc(p(0.0, 0.42), 0.42 * r, w, 0.0, 360.0, 1.0, |_| ink);
++            l.circle(p(0.0, 0.42), 0.13 * r, ink, 1.0);
++        }
++        _ => l.circle((cx, cy), 0.2 * r, ink, 1.0),
++    }
++}
++
++/// The gauge alone, `k` times its 1440p size.
++fn draw_gauge(g: &Gauge, k: f32) -> Option<Layer> {
++    let (family, tag, a, b) = style(g.kind);
++    let (dw, dh) = match family {
++        // With the revs (2026-12-14 evening) a strip and its thousands under the dial.
++        Family::Car if revs_known(g) => (300.0, 244.0),
++        Family::Car => (300.0, 202.0),
++        Family::Motorcycle => (290.0, 136.0),
++        Family::Bicycle => (214.0, 104.0),
++        Family::Boat => (300.0, 172.0),
++        Family::Aircraft => (340.0, 176.0),
++    };
++    let (w, h) = ((dw * k).round() as u32, (dh * k).round() as u32);
++    let mut l = Layer::new(w, h);
++    let mut cv = Canvas::new(w, h)?;
++    cv.clear((0, 0, 0));
++    let mut pen = Pen { cv };
++    let (wf, hf) = (w as f32, h as f32);
++
++    // The plate: the minimap's smoked glass and its faint light frame.
++    let plate = (0.5, 0.5, wf - 0.5, hf - 0.5);
++    glass(&mut l, plate, 18.0 * k, k);
++
++    // The header: the vehicle's name on the left, its kind on the right.
++    let tag_face = Face::ui(12.0 * k, true);
++    let tag_text = pen.fitted(tag, tag_face, wf * 0.42);
++    let tag_w = pen.text(&mut l, &tag_text, tag_face, wf - 15.0 * k, 18.0 * k, 1.0, deep(a), 1.0);
++    let name_face = Face::ui(15.0 * k, true);
++    let name = pen.fitted(&g.name.to_uppercase(), name_face, (wf - 42.0 * k - tag_w).max(20.0 * k));
++    pen.text(&mut l, &name, name_face, 15.0 * k, 18.0 * k, 0.0, INK, 1.0);
++
++    match family {
++        Family::Car => car(&mut l, &mut pen, g, k, a, b),
++        Family::Motorcycle => motorcycle(&mut l, &mut pen, g, k, a, b),
++        Family::Bicycle => bicycle(&mut l, &mut pen, g, k, a, b),
++        Family::Boat => boat(&mut l, &mut pen, g, k, a, b),
++        Family::Aircraft => aircraft(&mut l, &mut pen, g, k, b),
++    }
++    Some(l)
++}
++
++/// An accent light enough to read on the dark plate.
++fn deep(c: Col) -> Col {
++    mix(c, INK, 0.3)
++}
++
++/// `kmh` in the unit the gauge shows: mph when the trainer asks for it, else km/h.
++fn in_unit(g: &Gauge, kmh: u32) -> u32 {
++    if g.flags & MPH != 0 { (kmh as f32 / 1.609_344).round() as u32 } else { kmh }
++}
++
++/// The name of the unit the gauge shows.
++fn unit(g: &Gauge) -> &'static str {
++    if g.flags & MPH != 0 { "mph" } else { "km/h" }
++}
++
++/// A dial's fallback top or least top speed in km/h, in the unit the gauge shows.
++fn unit_f(g: &Gauge, kmh: f32) -> f32 {
++    if g.flags & MPH != 0 { kmh / 1.609_344 } else { kmh }
++}
++
++/// The dial's top and its step between marked speeds, from the vehicle's top speed.
++fn scale_of(top_kmh: u32, fallback: f32, least: f32) -> (f32, f32) {
++    let top = if top_kmh > 0 { top_kmh as f32 * 1.12 } else { fallback }.max(least);
++    let step = [10.0, 20.0, 25.0, 40.0, 50.0, 60.0, 80.0, 100.0, 200.0]
++        .into_iter()
++        .find(|s| (top / s).ceil() <= 9.0)
++        .unwrap_or(200.0);
++    ((top / step).ceil() * step, step)
++}
++
++/// The gear shown: OFF with the engine off and standing, R backing up, the game's gear when it
++/// gives one, else D.
++fn gear_text(g: &Gauge) -> (String, bool) {
++    if g.kmh == 0 && g.flags & ENGINE_ON == 0 {
++        return ("OFF".into(), false);
++    }
++    if g.flags & REVERSING != 0 || g.gear == Some(-1) {
++        return ("R".into(), true);
++    }
++    match g.gear {
++        Some(0) => ("N".into(), false),
++        Some(n) if n > 0 => (n.to_string(), false),
++        _ => ("D".into(), false),
++    }
++}
++
++/// Whether the gauge has the engine's speed and redline to draw the rev strip from.
++fn revs_known(g: &Gauge) -> bool {
++    g.rpm.is_some() && g.redline >= 1000
++}
++
++/// The rev strip under a car's dial (2026-12-14 evening): slanted
++/// segments lit to the engine's speed, like the motorcycle's speed bar; the last
++/// stretch before the redline amber and from the redline on red (tinted red standing still too),
++/// the thousands under it.
++fn revs(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, a: Col, b: Col, y0: f32) {
++    let Some(rpm) = g.rpm.filter(|_| revs_known(g)) else { return };
++    let w = l.w as f32;
++    let redline = g.redline as f32;
++    let top = (redline * 1.12 / 1000.0).ceil() * 1000.0;
++    let (x0, x1, y1) = (18.0 * k, w - 18.0 * k, y0 + 11.0 * k);
++    let (n, gap, skew) = (32, 2.5 * k, 4.0 * k);
++    let sw = (x1 - x0 - skew - gap * (n - 1) as f32) / n as f32;
++    let lit = (rpm as f32 / top).clamp(0.0, 1.0) * n as f32;
++    let red_from = redline / top;
++    let amber_from = red_from - 0.14;
++    for i in 0..n {
++        let x = x0 + i as f32 * (sw + gap);
++        let pts = [(x + skew, y0), (x + sw + skew, y0), (x + sw, y1), (x, y1)];
++        let f = (i as f32 + 0.5) / n as f32;
++        let on = (lit - i as f32).clamp(0.0, 1.0);
++        if f >= red_from {
++            l.poly(&pts, RED, 0.28 * (1.0 - on));
++        } else {
++            l.poly(&pts, INK, 0.13 * (1.0 - on));
++        }
++        if on > 0.0 {
++            let c = if f >= red_from {
++                RED
++            } else if f >= amber_from {
++                AMBER
++            } else {
++                mix(a, b, f / amber_from)
++            };
++            l.poly(&pts, c, on);
++        }
++    }
++    let face = Face::ui(10.5 * k, true);
++    for t in 0..=(top / 1000.0) as u32 {
++        let v = t as f32 * 1000.0;
++        let x = x0 + skew / 2.0 + (x1 - x0 - skew) * v / top;
++        let col = if v >= redline { deep(RED) } else { INK_SOFT };
++        pen.text(l, &t.to_string(), face, x, y1 + 10.0 * k, 0.5, col, 0.9);
++    }
++}
++
++/// An icon like the minimap's: a pastel rounded square outlined in ink.
++fn badge(l: &mut Layer, (cx, cy): (f32, f32), (bw, bh): (f32, f32), k: f32, fill: Col) {
++    let r = (cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0);
++    l.round_rect(r, 8.0 * k, None, |_| (mix(fill, PAPER, 0.35), 0.96));
++    l.round_rect(r, 8.0 * k, Some(1.8 * k), |_| (DARK, 0.9));
++}
++
++/// The minimap's smoked glass over `r`: dark, half see-through, a faint light frame.
++fn glass(l: &mut Layer, r: (f32, f32, f32, f32), radius: f32, k: f32) {
++    l.round_rect(r, radius, None, |t| (mix(rgb(26, 30, 40), rgb(14, 17, 24), t), 0.5 + 0.08 * t));
++    l.round_rect(r, radius, Some(1.5 * k), |_| (PAPER, 0.2));
++}
++
++fn gear_box(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, at: (f32, f32), size: (f32, f32), b: Col) {
++    let (text, reverse) = gear_text(g);
++    badge(l, at, size, k, if reverse { RED } else { b });
++    let face = Face::ui(if text.len() > 1 { 15.0 } else { 21.0 } * k, true);
++    pen.text(l, &text, face, at.0, at.1, 0.5, DARK, if text == "OFF" { 0.6 } else { 1.0 });
++}
++
++fn car(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, a: Col, b: Col) {
++    let w = l.w as f32;
++    let (cx, cy) = (w / 2.0, 118.0 * k);
++    let (r, thick) = (78.0 * k, 9.0 * k);
++    let (speed, top) = (in_unit(g, g.kmh), in_unit(g, g.top_kmh));
++    let (max, step) = scale_of(top, unit_f(g, 240.0), unit_f(g, 60.0));
++    let frac = (speed as f32 / max).clamp(0.0, 1.0);
++    const FROM: f32 = 135.0;
++    const SPAN: f32 = 270.0;
++    // The track and the fill along it.
++    l.arc((cx, cy), r, thick, FROM, SPAN, 0.14, |_| INK);
++    l.arc((cx, cy), r, thick, FROM, SPAN * frac, 1.0, |t| mix(a, b, t * frac));
++    // Marks: every step, a short one halfway; passed ones in the fill's colour.
++    let marks = (max / step).round() as i32;
++    let label_face = Face::ui(11.5 * k, true);
++    for i in 0..=marks * 2 {
++        let v = i as f32 * step / 2.0;
++        let at = (FROM + SPAN * v / max).to_radians();
++        let major = i % 2 == 0;
++        let (outer, len) = (r - thick / 2.0 - 3.0 * k, if major { 7.0 } else { 4.0 } * k);
++        let (c, s) = (at.cos(), at.sin());
++        let lit = v <= speed as f32 && speed > 0;
++        let col = if lit { deep(mix(a, b, v / max)) } else { INK };
++        let alpha = if major { 0.7 } else { 0.38 };
++        l.line((cx + c * outer, cy + s * outer), (cx + c * (outer - len), cy + s * (outer - len)), if major { 2.0 } else { 1.3 } * k, col, alpha);
++        if major {
++            let lr = r - 22.0 * k;
++            pen.text(l, &format!("{}", v as u32), label_face, cx + c * lr, cy + s * lr, 0.5, INK_SOFT, 0.9);
++        }
++    }
++    // The tip of the fill: a map pin, white in an ink ring.
++    let tip = (FROM + SPAN * frac).to_radians();
++    let tp = (cx + tip.cos() * r, cy + tip.sin() * r);
++    l.circle(tp, 7.5 * k, DARK, 0.92);
++    l.circle(tp, 5.2 * k, PAPER, 1.0);
++    // The speed in the middle, the gear in the gap below.
++    pen.text(l, &speed.to_string(), Face::ui(44.0 * k, true), cx, 110.0 * k, 0.5, INK, 1.0);
++    pen.text(l, unit(g), Face::ui(14.0 * k, true), cx, 140.0 * k, 0.5, INK_SOFT, 1.0);
++    gear_box(l, pen, g, k, (cx, 178.0 * k), (36.0 * k, 28.0 * k), b);
++    revs(l, pen, g, k, a, b, 206.0 * k);
++}
++
++fn motorcycle(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, a: Col, b: Col) {
++    let w = l.w as f32;
++    let (speed, top) = (in_unit(g, g.kmh), in_unit(g, g.top_kmh));
++    let (max, _) = scale_of(top, unit_f(g, 200.0), unit_f(g, 40.0));
++    let nw = pen.text(l, &speed.to_string(), Face::ui(54.0 * k, true), 16.0 * k, 66.0 * k, 0.0, INK, 1.0);
++    pen.text(l, unit(g), Face::ui(14.0 * k, true), 16.0 * k + nw + 7.0 * k, 80.0 * k, 0.0, INK_SOFT, 1.0);
++    gear_box(l, pen, g, k, (w - 16.0 * k - 19.0 * k, 66.0 * k), (38.0 * k, 40.0 * k), b);
++    // The segment bar.
++    let (x0, x1, y0, y1) = (16.0 * k, w - 16.0 * k, 102.0 * k, 118.0 * k);
++    let (n, gap, skew) = (24, 3.0 * k, 5.0 * k);
++    let sw = (x1 - x0 - skew - gap * (n - 1) as f32) / n as f32;
++    let lit = (speed as f32 / max).clamp(0.0, 1.0) * n as f32;
++    for i in 0..n {
++        let x = x0 + i as f32 * (sw + gap);
++        let pts = [(x + skew, y0), (x + sw + skew, y0), (x + sw, y1), (x, y1)];
++        let on = (lit - i as f32).clamp(0.0, 1.0);
++        l.poly(&pts, INK, 0.13 * (1.0 - on));
++        if on > 0.0 {
++            l.poly(&pts, mix(a, b, i as f32 / (n - 1) as f32), on);
++        }
++    }
++}
++
++fn bicycle(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, a: Col, b: Col) {
++    let w = l.w as f32;
++    let (speed, top) = (in_unit(g, g.kmh), in_unit(g, g.top_kmh));
++    let (max, _) = scale_of(top, unit_f(g, 45.0), unit_f(g, 30.0));
++    let nw = pen.text(l, &speed.to_string(), Face::ui(44.0 * k, true), 16.0 * k, 58.0 * k, 0.0, INK, 1.0);
++    pen.text(l, unit(g), Face::ui(13.0 * k, true), 16.0 * k + nw + 6.0 * k, 70.0 * k, 0.0, INK_SOFT, 1.0);
++    bar(l, (16.0 * k, w - 16.0 * k), 84.0 * k, 6.0 * k, speed as f32 / max, a, b);
++}
++
++/// A thin rounded bar filled to `frac`.
++fn bar(l: &mut Layer, (x0, x1): (f32, f32), y: f32, th: f32, frac: f32, a: Col, b: Col) {
++    let frac = frac.clamp(0.0, 1.0);
++    l.round_rect((x0, y, x1, y + th), th / 2.0, None, |_| (INK, 0.13));
++    if frac > 0.0 {
++        let xe = x0 + (x1 - x0) * frac;
++        let span = x1 - x0;
++        l.each((x0, y, xe.max(x0 + th), y + th), |fx, fy| {
++            let (cy, r) = (y + th / 2.0, th / 2.0);
++            let qx = if fx < x0 + r { x0 + r - fx } else if fx > xe - r { fx - (xe - r) } else { 0.0 };
++            let d = (qx * qx + (fy - cy).powi(2)).sqrt() - r;
++            let cv = cover(d);
++            (cv > 0.0).then(|| (mix(a, b, (fx - x0) / span), cv))
++        });
++    }
++}
++
++/// The compass tape across `x0..x1` like the game's own at the top of the screen: 120 degrees
++/// round the heading, marks every 5, the points' letters, a caret at the heading.
++fn compass(l: &mut Layer, pen: &mut Pen, k: f32, (x0, x1): (f32, f32), mid: f32, heading: f32, accent: Col) {
++    let cx = (x0 + x1) / 2.0;
++    let half = 60.0;
++    let per_deg = (x1 - x0) / (2.0 * half);
++    let fade = |x: f32| ((x - x0).min(x1 - x) / (26.0 * k)).clamp(0.0, 1.0);
++    let base = mid + 8.0 * k;
++    for xi in x0.floor() as i32..x1.ceil() as i32 {
++        let f = fade(xi as f32 + 0.5);
++        for dy in 0..(1.4 * k).round().max(1.0) as i32 {
++            l.put(xi, base.floor() as i32 + dy, INK, 0.45 * f);
++        }
++    }
++    let first = ((heading - half) / 5.0).floor() as i32;
++    let last = ((heading + half) / 5.0).ceil() as i32;
++    let letters = [(0, "N"), (45, "NE"), (90, "E"), (135, "SE"), (180, "S"), (225, "SW"), (270, "W"), (315, "NW")];
++    for i in first..=last {
++        let d = i * 5;
++        let x = cx + (d as f32 - heading) * per_deg;
++        let f = fade(x);
++        if f <= 0.0 {
++            continue;
++        }
++        let deg = d.rem_euclid(360);
++        let tall = deg % 15 == 0;
++        l.line((x, base), (x, base - if tall { 6.0 } else { 3.0 } * k), 1.3 * k, INK, if tall { 0.7 } else { 0.4 } * f);
++        if let Some((_, s)) = letters.iter().find(|(at, _)| *at == deg) {
++            let cardinal = s.chars().count() == 1;
++            let face = Face::ui(if cardinal { 14.0 } else { 11.0 } * k, true);
++            pen.text(l, s, face, x, mid - 5.0 * k, 0.5, if cardinal { INK } else { INK_SOFT }, f);
++        }
++    }
++    l.poly(&[(cx - 6.0 * k, base + 9.0 * k), (cx + 6.0 * k, base + 9.0 * k), (cx, base + 2.0 * k)], accent, 1.0);
++}
++
++fn divider(l: &mut Layer, x: f32, (y0, y1): (f32, f32), k: f32) {
++    l.line((x, y0), (x, y1), 1.3 * k, INK, 0.2);
++}
++
++fn boat(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, a: Col, b: Col) {
++    let w = l.w as f32;
++    compass(l, pen, k, (16.0 * k, w - 16.0 * k), 47.0 * k, g.heading as f32, b);
++    let knots = (g.kmh as f32 / 1.852).round() as u32;
++    pen.text(l, &knots.to_string(), Face::ui(48.0 * k, true), w * 0.32, 103.0 * k, 0.5, INK, 1.0);
++    pen.text(l, "KNOTS", Face::ui(12.0 * k, true), w * 0.32, 134.0 * k, 0.5, INK_SOFT, 1.0);
++    divider(l, w * 0.6, (80.0 * k, 140.0 * k), k);
++    pen.text(l, &in_unit(g, g.kmh).to_string(), Face::ui(26.0 * k, true), w * 0.8, 101.0 * k, 0.5, INK, 1.0);
++    pen.text(l, unit(g), Face::ui(12.0 * k, true), w * 0.8, 125.0 * k, 0.5, INK_SOFT, 1.0);
++    let (max, _) = scale_of(g.top_kmh, 100.0, 40.0);
++    bar(l, (16.0 * k, w - 16.0 * k), 152.0 * k, 5.0 * k, g.kmh as f32 / max, a, b);
++}
++
++fn aircraft(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, b: Col) {
++    let w = l.w as f32;
++    compass(l, pen, k, (16.0 * k, w - 16.0 * k), 47.0 * k, g.heading as f32, b);
++    let (c1, c2, c3) = (w * 0.19, w * 0.52, w * 0.83);
++    let big = Face::ui(38.0 * k, true);
++    let label = Face::ui(11.0 * k, true);
++    let small = Face::ui(12.0 * k, true);
++    // Speed.
++    let knots = (g.kmh as f32 / 1.852).round() as u32;
++    pen.text(l, &knots.to_string(), big, c1, 101.0 * k, 0.5, INK, 1.0);
++    pen.text(l, "KNOTS", label, c1, 128.0 * k, 0.5, INK_SOFT, 1.0);
++    pen.text(l, &format!("{} {}", in_unit(g, g.kmh), unit(g)), small, c1, 148.0 * k, 0.5, INK_SOFT, 0.85);
++    divider(l, w * 0.36, (80.0 * k, 156.0 * k), k);
++    // Height above the ground (above the sea when the ground is unknown).
++    let height = g.height_m.unwrap_or(g.altitude_m).max(0);
++    pen.text(l, &height.to_string(), big, c2, 101.0 * k, 0.5, INK, 1.0);
++    pen.text(l, "HEIGHT (M)", label, c2, 128.0 * k, 0.5, INK_SOFT, 1.0);
++    pen.text(l, &format!("{} m ASL", g.altitude_m.max(0)), small, c2, 148.0 * k, 0.5, INK_SOFT, 0.85);
++    divider(l, w * 0.68, (80.0 * k, 156.0 * k), k);
++    // Climb, with an arrow in a badge.
++    let climb = g.climb_dm as f32 / 10.0;
++    let still = climb.abs() < 0.3;
++    let (bx, by) = (c3 - 26.0 * k, 99.0 * k);
++    if !still {
++        let up = climb > 0.0;
++        badge(l, (bx, by), (20.0 * k, 20.0 * k), k, if up { rgb(96, 214, 140) } else { rgb(255, 186, 84) });
++        let s = 5.0 * k;
++        if up {
++            l.poly(&[(bx - s, by + s * 0.55), (bx + s, by + s * 0.55), (bx, by - s * 0.75)], DARK, 1.0);
++        } else {
++            l.poly(&[(bx - s, by - s * 0.55), (bx, by + s * 0.75), (bx + s, by - s * 0.55)], DARK, 1.0);
++        }
++    }
++    let ct = if still { "0".to_string() } else { format!("{:.1}", climb.abs()) };
++    pen.text(l, &ct, Face::ui(26.0 * k, true), if still { c3 } else { c3 + 8.0 * k }, 99.0 * k, 0.5, INK, 1.0);
++    pen.text(l, "CLIMB", label, c3, 128.0 * k, 0.5, INK_SOFT, 1.0);
++    pen.text(l, "m/s", small, c3, 148.0 * k, 0.5, INK_SOFT, 0.85);
++}
++
++// ---- Evail Speedometer's menu ---------------------------------------------------------------
++
++/// The menu's accent: the plain car's blues.
++const MENU_A: Col = rgb(110, 190, 255);
++const MENU_B: Col = rgb(140, 255, 220);
++/// The menu's width at 1440p: the car gauge's, so the menu, the key panel and the gauge stand in
++/// one column.
++const MENU_W: f32 = 300.0;
++const MENU_ROW: f32 = 34.0;
++
++/// Evail Speedometer's small menu (2026-12-15), at an output `out_h` pixels high: the gauge's dark
++/// glass and light ink, an icon in a round badge for each vehicle function, switches, the rows'
++/// keys as keycaps, what the picked row does, and the menu's own keys as keycaps at the bottom.
++pub fn render_menu(m: &super::list::ListMenu, out_h: u32) -> Option<Rgba> {
++    use super::list::{ListKind, ROWS};
++    let k = (out_h as f32 / 1440.0).clamp(0.5, 3.0);
++    let shown = m.rows.len().clamp(1, ROWS) as f32;
++    let (head, list_top) = (36.0, 44.0);
++    let list_bottom = list_top + shown * MENU_ROW;
++    let text_h = 44.0;
++    let foot = 34.0;
++    let hf = (list_bottom + 8.0 + text_h + foot) * k;
++    let (w, h) = ((MENU_W * k).round() as u32, hf.round() as u32);
++    let wf = w as f32;
++    let mut l = Layer::new(w, h);
++    let mut cv = Canvas::new(w, h)?;
++    cv.clear((0, 0, 0));
++    let mut pen = Pen { cv };
++    let p = |v: f32| v * k;
++    glass(&mut l, (0.5, 0.5, wf - 0.5, h as f32 - 0.5), 18.0 * k, k);
++
++    // The header, as the gauge's: the title on the left, the name on the right in the accent.
++    let tag_w = pen.text(&mut l, &m.brand, Face::ui(12.0 * k, true), wf - p(15.0), p(18.0), 1.0, deep(MENU_A), 1.0);
++    let title_face = Face::ui(15.0 * k, true);
++    let title = pen.fitted(&m.title.to_uppercase(), title_face, (wf - p(42.0) - tag_w).max(p(20.0)));
++    pen.text(&mut l, &title, title_face, p(15.0), p(18.0), 0.0, INK, 1.0);
++    l.line((p(14.0), p(head)), (wf - p(14.0), p(head)), 1.0 * k, INK, 0.14);
++
++    // The rows.
++    let (badge_r, label_x, right) = (p(11.0), p(46.0), wf - p(14.0));
++    for (i, row) in m.rows.iter().enumerate().take(ROWS) {
++        let top = p(list_top + i as f32 * MENU_ROW);
++        let mid = top + p(MENU_ROW / 2.0);
++        let picked = m.highlighted == Some(i);
++        if picked {
++            l.round_rect((p(7.0), top + p(2.0), wf - p(7.0), top + p(MENU_ROW - 2.0)), p(9.0), None, |_| (PAPER, 0.13));
++            l.round_rect((p(7.0), top + p(8.0), p(10.0), top + p(MENU_ROW - 8.0)), p(1.5), None, |t| (mix(MENU_A, MENU_B, t), 1.0));
++        }
++        // The icon: a vehicle function's, the gauge's or the keys' for the first rows.
++        let bc = (p(15.0) + badge_r, mid);
++        let ink = if picked { INK } else { mix(rgb(60, 66, 80), INK, 0.7) };
++        match (row.icon.as_str(), row.label.as_str()) {
++            ("", "Speedometer") => {
++                l.arc(bc, badge_r * 0.72, 1.6 * k, 135.0, 270.0, 1.0, |_| ink);
++                l.line(bc, (bc.0 + badge_r * 0.45, bc.1 - badge_r * 0.35), 1.8 * k, ink, 1.0);
++                l.circle(bc, 1.8 * k, ink, 1.0);
++            }
++            ("", "Key panel") => {
++                let r = (bc.0 - badge_r * 0.75, bc.1 - badge_r * 0.6, bc.0 + badge_r * 0.75, bc.1 + badge_r * 0.6);
++                l.round_rect(r, 3.0 * k, Some(1.5 * k), |_| (ink, 1.0));
++                l.line((bc.0 - badge_r * 0.35, bc.1 + badge_r * 0.15), (bc.0 + badge_r * 0.35, bc.1 + badge_r * 0.15), 1.5 * k, ink, 1.0);
++            }
++            ("", "Units") => {
++                pen.text(&mut l, "123", Face::ui(9.5 * k, true), bc.0, bc.1, 0.5, ink, 1.0);
++            }
++            ("", _) => {}
++            (name, _) => {
++                l.circle(bc, badge_r, rgb(60, 66, 80), if picked { 0.9 } else { 0.7 });
++                l.arc(bc, badge_r - 0.8 * k, 1.4 * k, 0.0, 360.0, 0.3, |_| INK);
++                icon(&mut l, name, bc, 13.5 * k, ink);
++            }
++        }
++        // From the right: the switch, the key's cap or the detail.
++        let mut end = right;
++        match row.kind {
++            ListKind::Toggle(on) => {
++                let (x0, x1, t0, t1) = (right - p(34.0), right, mid - p(9.0), mid + p(9.0));
++                if on {
++                    l.round_rect((x0, t0, x1, t1), p(9.0), None, |t| (mix(MENU_A, MENU_B, t), 1.0));
++                    l.circle((x1 - p(9.0), mid), p(6.5), PAPER, 1.0);
++                } else {
++                    l.round_rect((x0, t0, x1, t1), p(9.0), None, |_| (INK, 0.1));
++                    l.round_rect((x0, t0, x1, t1), p(9.0), Some(1.4 * k), |_| (INK, 0.35));
++                    l.circle((x0 + p(9.0), mid), p(5.5), INK_SOFT, 1.0);
++                }
++                end = x0 - p(10.0);
++            }
++            ListKind::Submenu => {
++                let w = pen.text(&mut l, "›", Face::ui(20.0 * k, true), right, mid, 1.0, if picked { INK } else { INK_SOFT }, 1.0);
++                end = right - w - p(10.0);
++            }
++            ListKind::Action => {}
++        }
++        if !row.key.is_empty() {
++            let face = Face::ui(12.5 * k, true);
++            let cap = cap_text(&row.key);
++            let cw = (pen.cv.text_size(cap, face).0 as f32 + p(11.0)).max(p(24.0));
++            let rect = (end - cw, mid - p(11.0), end, mid + p(11.0));
++            l.round_rect((rect.0, rect.1 + p(2.0), rect.2, rect.3 + p(2.0)), p(6.0), None, |_| (DARK, 0.5));
++            l.round_rect(rect, p(6.0), None, |_| (PAPER, 0.92));
++            l.round_rect(rect, p(6.0), Some(1.5 * k), |_| (DARK, 0.85));
++            pen.text(&mut l, cap, face, end - cw / 2.0, mid, 0.5, DARK, 1.0);
++            end = rect.0 - p(10.0);
++        }
++        if !row.detail.is_empty() {
++            let face = Face::ui(13.0 * k, true);
++            let detail = pen.fitted(&row.detail, face, p(90.0));
++            let w = pen.text(&mut l, &detail, face, end, mid, 1.0, deep(MENU_A), 1.0);
++            end -= w + p(10.0);
++        }
++        let face = Face::ui(15.0 * k, picked);
++        let label = pen.fitted(&row.label, face, (end - label_x).max(p(20.0)));
++        pen.text(&mut l, &label, face, label_x, mid, 0.0, if picked { INK } else { mix(INK_SOFT, INK, 0.45) }, 1.0);
++    }
++    if m.rows.is_empty() {
++        pen.text(&mut l, "Nothing here", Face::ui(15.0 * k, false), label_x, p(list_top + MENU_ROW / 2.0), 0.0, INK_SOFT, 1.0);
++    }
++    // A thin bar at the right when not every row fits.
++    if m.total > ROWS {
++        let (t0, tall) = (p(list_top), p(ROWS as f32 * MENU_ROW));
++        let part = (tall * ROWS as f32 / m.total as f32).max(p(14.0));
++        let at = t0 + (tall - part) * m.first as f32 / (m.total - ROWS) as f32;
++        l.round_rect((wf - p(5.0), at, wf - p(3.0), at + part), p(1.0), None, |_| (INK, 0.5));
++    }
++
++    // What the picked row does, or a note in amber (asking for a key, a key that is taken).
++    let y0 = p(list_bottom + 8.0);
++    l.line((p(14.0), y0 - p(4.0)), (wf - p(14.0), y0 - p(4.0)), 1.0 * k, INK, 0.14);
++    let room = wf - p(30.0);
++    // Both on up to two lines, the second cut short when there is more.
++    let (text, face, colour) =
++        if m.note.is_empty() { (&m.description, Face::ui(12.5 * k, false), INK_SOFT) } else { (&m.note, Face::ui(13.0 * k, true), AMBER) };
++    let mut lines: Vec<String> = Vec::new();
++    let mut line = String::new();
++    for word in text.split_whitespace() {
++        let tried = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
++        if !line.is_empty() && pen.cv.text_size(&tried, face).0 as f32 > room {
++            lines.push(std::mem::replace(&mut line, word.to_owned()));
++        } else {
++            line = tried;
++        }
++    }
++    if !line.is_empty() {
++        lines.push(line);
++    }
++    for (n, text) in lines.iter().take(2).enumerate() {
++        let text = if n == 1 && lines.len() > 2 { pen.fitted(&lines[1..].join(" "), face, room) } else { pen.fitted(text, face, room) };
++        pen.text(&mut l, &text, face, p(15.0), y0 + p(11.0 + 19.0 * n as f32), 0.0, colour, 1.0);
++    }
++
++    // The menu's own keys: a keycap and what it does.
++    let mid = h as f32 - p(foot / 2.0) - p(2.0);
++    let (cap_face, word_face) = (Face::ui(11.0 * k, true), Face::ui(12.0 * k, true));
++    let mut x = p(14.0);
++    for (key, what) in &m.keys {
++        let cap = cap_text(key);
++        let cw = (pen.cv.text_size(cap, cap_face).0 as f32 + p(10.0)).max(p(22.0));
++        let rect = (x, mid - p(10.0), x + cw, mid + p(10.0));
++        l.round_rect((rect.0, rect.1 + p(2.0), rect.2, rect.3 + p(2.0)), p(5.0), None, |_| (DARK, 0.5));
++        l.round_rect(rect, p(5.0), None, |_| (PAPER, 0.92));
++        pen.text(&mut l, cap, cap_face, x + cw / 2.0, mid, 0.5, DARK, 1.0);
++        x += cw + p(5.0);
++        x += pen.text(&mut l, what, word_face, x, mid, 0.0, INK_SOFT, 1.0) + p(12.0);
++    }
++    Some(Rgba { width: w, height: h, pixels: l.rgba8() })
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn car() -> Gauge {
++        Gauge { kind: 2, kmh: 123, top_kmh: 280, height_m: None, altitude_m: 4, climb_dm: 0, heading: 245, gear: None, rpm: None, redline: 0, flags: 1, name: "Banshee".into(), keys: Vec::new() }
++    }
++
++    #[test]
++    fn every_kind_draws_at_1440p() {
++        for kind in 0..=16 {
++            let g = Gauge { kind, ..car() };
++            let p = render(&g, 1440).expect("drawn");
++            assert_eq!(p.pixels.len(), (p.width * p.height) as usize);
++            assert!(p.pixels.iter().any(|px| px[3] > 200), "kind {kind} has a plate");
++            assert!(p.pixels.iter().any(|px| px[3] == 0), "kind {kind} has see-through corners");
++        }
++    }
++
++    #[test]
++    fn the_dial_follows_the_top_speed() {
++        assert_eq!(scale_of(280, 240.0, 60.0), (320.0, 40.0));
++        assert_eq!(scale_of(0, 240.0, 60.0), (240.0, 40.0));
++        assert_eq!(scale_of(30, 45.0, 30.0), (40.0, 10.0));
++    }
++
++    /// A hint of `keys` for the function drawn as `icon`.
++    fn hint(keys: &[&str], icon: &str, on: Option<bool>) -> Hint {
++        Hint { keys: keys.iter().map(|k| (*k).to_owned()).collect(), icon: icon.to_owned(), on, label: icon.to_owned() }
++    }
++
++    /// A car's keys: the lights as bindings.ini has them, Evail's vehicle functions on 1 to 7.
++    fn car_keys() -> Vec<Hint> {
++        vec![
++            hint(&["H"], "lights", None),
++            hint(&["1"], "highbeam", Some(true)),
++            hint(&["2"], "hazard", Some(false)),
++            hint(&["3"], "windows", Some(false)),
++            hint(&["4"], "trunk", Some(true)),
++            hint(&["5"], "hood", Some(false)),
++            hint(&["6"], "lock", Some(false)),
++            hint(&["7"], "engine", Some(true)),
++        ]
++    }
++
++    #[test]
++    fn the_keys_go_above_the_gauge() {
++        let bare = render(&car(), 1440).expect("drawn");
++        let with = render(&Gauge { keys: car_keys(), ..car() }, 1440).expect("drawn");
++        assert_eq!(with.width, bare.width);
++        assert!(with.height > bare.height + 60, "a panel of two rows");
++        // The gauge itself is the bottom of the picture, unchanged.
++        let tail = &with.pixels[((with.height - bare.height) * with.width) as usize..];
++        assert!(tail == bare.pixels.as_slice());
++        // Drawn again from the kept panel: the same picture.
++        let again = render(&Gauge { keys: car_keys(), kmh: 124, ..car() }, 1440).expect("drawn");
++        assert_eq!(again.height, with.height);
++        let t = std::time::Instant::now();
++        for v in 0..20 {
++            render(&Gauge { keys: car_keys(), kmh: v, ..car() }, 1440).expect("drawn");
++        }
++        eprintln!("gauge with keys: {:.2} ms a draw", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
++    }
++
++    /// With GAUGE_PREVIEW_DIR set: each kind drawn at 1440p into `<kind>.rgba` (width, height as
++    /// two little-endian u32, then RGBA rows) for a look before a game test.
++    #[test]
++    fn preview() {
++        let Ok(dir) = std::env::var("GAUGE_PREVIEW_DIR") else { return };
++        let samples = [
++            ("superbil", Gauge { kind: 2, kmh: 187, top_kmh: 296, gear: Some(5), rpm: Some(5400), redline: 7200, name: "Banshee".into(), keys: car_keys(), ..car() }),
++            ("suv", Gauge { kind: 5, kmh: 64, top_kmh: 172, gear: Some(2), rpm: Some(3100), redline: 5952, name: "Granger 3600LX".into(), ..car() }),
++            ("suv-rodt", Gauge { kind: 5, kmh: 42, top_kmh: 172, gear: Some(1), rpm: Some(6050), redline: 5952, name: "Dubsta".into(), ..car() }),
++            ("suv-tomgang", Gauge { kind: 5, kmh: 0, top_kmh: 172, gear: Some(1), rpm: Some(800), redline: 5952, name: "Dubsta".into(), ..car() }),
++            ("utrykning-rygger", Gauge { kind: 9, kmh: 12, top_kmh: 205, flags: REVERSING | ENGINE_ON, name: "Police Cruiser".into(), keys: vec![hint(&["H"], "lights", None), hint(&["1"], "highbeam", Some(false)), hint(&["2"], "hazard", Some(true)), hint(&["5"], "hood", Some(false)), hint(&["7"], "engine", Some(true))], ..car() }),
++            ("motorsykkel", Gauge { kind: 11, kmh: 142, top_kmh: 210, name: "Sanchez".into(), keys: vec![hint(&["H"], "lights", None), hint(&["1"], "highbeam", Some(true)), hint(&["2"], "hazard", Some(false)), hint(&["7"], "engine", Some(true))], ..car() }),
++            ("sykkel", Gauge { kind: 12, kmh: 23, top_kmh: 38, name: "BMX".into(), ..car() }),
++            ("baat", Gauge { kind: 13, kmh: 61, top_kmh: 95, heading: 32, name: "Squalo".into(), keys: vec![hint(&["H"], "lights", None), hint(&["7"], "engine", Some(true))], ..car() }),
++            ("vannscooter", Gauge { kind: 14, kmh: 78, top_kmh: 104, heading: 300, name: "Seashark".into(), ..car() }),
++            ("helikopter", Gauge { kind: 15, kmh: 160, top_kmh: 260, heading: 178, height_m: Some(152), altitude_m: 171, climb_dm: 42, name: "Maverick".into(), keys: vec![hint(&["7"], "engine", Some(true))], ..car() }),
++            ("fly", Gauge { kind: 16, kmh: 310, top_kmh: 420, heading: 85, height_m: Some(640), altitude_m: 655, climb_dm: -31, name: "Dodo".into(), keys: vec![hint(&["G"], "gear", None), hint(&["7"], "engine", Some(false))], ..car() }),
++        ];
++        for (file, g) in samples {
++            let p = render(&g, 1440).expect("drawn");
++            let mut bytes = Vec::with_capacity(8 + p.pixels.len() * 4);
++            bytes.extend_from_slice(&p.width.to_le_bytes());
++            bytes.extend_from_slice(&p.height.to_le_bytes());
++            for px in &p.pixels {
++                bytes.extend_from_slice(px);
++            }
++            std::fs::write(std::path::Path::new(&dir).join(format!("{file}.rgba")), bytes).expect("written");
++        }
++    }
++
++    /// With GAUGE_PREVIEW_DIR set: Evail Speedometer's menu at 1440p (`meny-*.rgba`), with a
++    /// row picked, while asking for a key, and the mph gauge.
++    #[test]
++    fn menu_preview() {
++        use super::super::list::{ListKind, ListMenu, ListRow, MenuLook};
++        let row = |label: &str, kind: ListKind, key: &str, icon: &str, detail: &str| ListRow { label: label.into(), detail: detail.into(), kind, key: key.into(), icon: icon.into() };
++        let rows = vec![
++            row("Speedometer", ListKind::Toggle(true), "", "", ""),
++            row("Key panel", ListKind::Toggle(false), "", "", ""),
++            row("Units", ListKind::Action, "", "", "km/h"),
++            row("High beams", ListKind::Action, "1", "highbeam", ""),
++            row("Hazard lights", ListKind::Action, "2", "hazard", ""),
++            row("Windows", ListKind::Action, "3", "windows", ""),
++            row("Trunk", ListKind::Action, "4", "trunk", ""),
++            row("Hood", ListKind::Action, "5", "hood", ""),
++            row("Lock doors", ListKind::Action, "", "lock", ""),
++            row("Engine", ListKind::Action, "7", "engine", ""),
++        ];
++        let keys = |k: &[(&str, &str)]| k.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect::<Vec<_>>();
++        let menu = ListMenu {
++            brand: "EVAIL".into(),
++            title: "Speedometer".into(),
++            rows,
++            highlighted: Some(4),
++            total: 10,
++            description: "Both indicators blinking, or off. Tab: change its key.".into(),
++            look: MenuLook::Gauge,
++            keys: keys(&[("Enter", "select"), ("Tab", "set key"), ("F4", "close")]),
++            ..ListMenu::default()
++        };
++        let binding = ListMenu { note: "Press the key for \"Lock doors\"".into(), highlighted: Some(8), keys: keys(&[("Esc", "cancel"), ("Bksp", "remove key")]), ..menu.clone() };
++        let first = ListMenu { note: "The vehicle functions got keys 1 2 3 4 5 6 7. Tab on a row changes its key.".into(), highlighted: Some(0), ..menu.clone() };
++        let t = std::time::Instant::now();
++        let drawn = render_menu(&menu, 1440).expect("drawn");
++        eprintln!("speedometer menu: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
++        assert_eq!(drawn.width, 300);
++        let Ok(dir) = std::env::var("GAUGE_PREVIEW_DIR") else { return };
++        let mph = render(&Gauge { kind: 2, kmh: 187, top_kmh: 296, gear: Some(5), rpm: Some(5400), redline: 7200, flags: ENGINE_ON | MPH, name: "Banshee".into(), keys: car_keys(), ..car() }, 1440).expect("drawn");
++        for (file, p) in [("meny", drawn), ("meny-tast", render_menu(&binding, 1440).expect("drawn")), ("meny-1080", render_menu(&menu, 1080).expect("drawn")), ("mph", mph), ("meny-start", render_menu(&first, 1440).expect("drawn"))] {
++            let mut bytes = Vec::with_capacity(8 + p.pixels.len() * 4);
++            bytes.extend_from_slice(&p.width.to_le_bytes());
++            bytes.extend_from_slice(&p.height.to_le_bytes());
++            for px in &p.pixels {
++                bytes.extend_from_slice(px);
++            }
++            std::fs::write(std::path::Path::new(&dir).join(format!("{file}.rgba")), bytes).expect("written");
++        }
++    }
++
++    #[test]
++    fn the_gear_box_says_r_backing_up() {
++        let g = Gauge { flags: REVERSING | ENGINE_ON, ..car() };
++        assert_eq!(gear_text(&g).0, "R");
++        assert_eq!(gear_text(&car()).0, "D");
++        assert_eq!(gear_text(&Gauge { gear: Some(3), ..car() }).0, "3");
++        assert_eq!(gear_text(&Gauge { kmh: 0, flags: 0, ..car() }).0, "OFF");
++        assert_eq!(gear_text(&Gauge { kmh: 0, flags: 0, gear: Some(-1), ..car() }).0, "OFF");
++        assert_eq!(gear_text(&Gauge { gear: Some(-1), ..car() }).0, "R");
++    }
++
++    #[test]
++    fn the_revs_add_a_strip() {
++        let bare = render(&car(), 1440).expect("drawn");
++        let revs = render(&Gauge { gear: Some(2), rpm: Some(3000), redline: 5952, ..car() }, 1440).expect("drawn");
++        assert_eq!(revs.width, bare.width);
++        assert!(revs.height > bare.height + 30, "a strip and its numbers");
++        // No redline: no strip.
++        let none = render(&Gauge { rpm: Some(3000), redline: 0, ..car() }, 1440).expect("drawn");
++        assert_eq!(none.height, bare.height);
++    }
++}
+diff --git a/crates/larp-gpu/src/overlay/list.rs b/crates/larp-gpu/src/overlay/list.rs
+new file mode 100644
+index 0000000..98c97b5
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/list.rs
+@@ -0,0 +1,222 @@
++//! The Evail menu (`larp_hle::evail`): a list of rows at the left of the picture, drawn in the
++//! look of Darner's settings menu (its colours, face, toggle switches and gradient bar; see
++//! [`super::canvas`]). The rows come from the trainer inside the title; larp only draws them.
++
++use super::Picture;
++use super::canvas::{Canvas, Face, mix, theme};
++
++/// What a row does.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ListKind {
++    Action,
++    Submenu,
++    Toggle(bool),
++}
++
++/// One row: its label, a detail shown on the right (a vehicle's make), what it does, and the
++/// key bound to it (empty: none).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ListRow {
++    pub label: String,
++    pub detail: String,
++    pub kind: ListKind,
++    pub key: String,
++    /// The key panel's icon for a vehicle function's row (the speedometer's menu shows it).
++    pub icon: String,
++}
++
++/// How the menu is drawn: Evail's list at the left, or the speedometer's small menu, dark glass
++/// above the gauge in the lower right (`gauge::render_menu`; Evail Speedometer, 2026-12-15).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum MenuLook {
++    #[default]
++    Side,
++    Gauge,
++}
++
++/// The menu as it stands.
++#[derive(Debug, Clone, PartialEq, Eq, Default)]
++pub struct ListMenu {
++    /// Small, above the title ("EVAIL").
++    pub brand: String,
++    pub title: String,
++    /// "3/25".
++    pub counter: String,
++    /// The page's search field, for a page with one.
++    pub search: Option<String>,
++    /// The rows shown (at most [`ROWS`]).
++    pub rows: Vec<ListRow>,
++    pub highlighted: Option<usize>,
++    /// The index of the first row shown among all the page's, and how many it has.
++    pub first: usize,
++    pub total: usize,
++    pub description: String,
++    /// A line in amber (asking for a key, a key refused).
++    pub note: String,
++    /// The keys, at the bottom.
++    pub hint: String,
++    pub look: MenuLook,
++    /// The keys at the bottom as keycaps and what each does (the speedometer's menu draws these
++    /// instead of `hint`).
++    pub keys: Vec<(String, String)>,
++}
++
++/// Rows a page shows at once (the trainer's own count).
++pub const ROWS: usize = 10;
++
++const W: f32 = 500.0;
++const ROW_H: f32 = 34.0;
++const SIDE: f32 = 18.0;
++
++/// The menu drawn for an output `out_w` x `out_h`: at 1080 lines one pixel for each of its own,
++/// in proportion above and below.
++pub(super) fn render(m: &ListMenu, out_w: u32, out_h: u32) -> Option<Picture> {
++    let k = (out_h as f32 / 1080.0).clamp(0.75, 2.5);
++    let list_top = if m.search.is_some() { 124.0 } else { 84.0 };
++    let list_bottom = list_top + ROWS as f32 * ROW_H;
++    let h = list_bottom + 128.0;
++    let (width, height) = ((W * k).round() as u32, (h * k).round() as u32);
++    if width + 8 > out_w || height + 8 > out_h {
++        return None;
++    }
++    let mut c = Canvas::new(width, height)?;
++    let p = |v: f32| v * k;
++    let px = |v: f32| (v * k).round() as i32;
++    let font = |size: f32, bold: bool| Face::ui(size * k, bold);
++    let hair = p(1.0).max(1.0);
++
++    // The ground: dark, a little more violet to the right, a frame and the gradient on top.
++    c.clear(theme::BG);
++    c.shade((0.0, 0.0, p(W), p(h)), theme::BG, theme::ROW_HI, 1.0, 1.0);
++    c.stroke_border(hair.round() as u32, theme::BORDER);
++    c.shade((0.0, 0.0, p(W), p(4.0)), theme::PINK, theme::CYAN, 1.0, 1.0);
++
++    // The name, the page's title and where the cursor stands.
++    c.text_mid(px(SIDE + 4.0), px(22.0), &m.brand, font(13.0, true), theme::PINK, false);
++    let counter_w = c.text_mid(px(W - SIDE - 4.0), px(50.0), &m.counter, font(14.0, false), theme::MUTED, true);
++    let room = px(W - 2.0 * SIDE - 16.0) - counter_w;
++    let title = c.fitted(&m.title, font(27.0, true), room);
++    c.text_mid(px(SIDE + 4.0), px(50.0), &title, font(27.0, true), theme::TEXT, false);
++    c.shade((p(SIDE), p(74.0), p(W - SIDE), p(74.0) + hair), theme::PINK, theme::CYAN, 0.8, 0.8);
++
++    // The search field.
++    if let Some(search) = &m.search {
++        let (x0, y0, x1, y1) = (SIDE, 84.0, W - SIDE, 114.0);
++        c.round_rect((p(x0), p(y0), p(x1), p(y1)), p(8.0), theme::MUTED, theme::MUTED, 0.15, None);
++        c.round_rect((p(x0), p(y0), p(x1), p(y1)), p(8.0), theme::PINK, theme::CYAN, 0.9, Some(p(1.5)));
++        let mid = px((y0 + y1) / 2.0);
++        let face = font(16.0, false);
++        if search.is_empty() {
++            c.text_mid(px(x0 + 12.0), mid, "Type to search", face, theme::MUTED, false);
++        } else {
++            let shown = format!("{search}_");
++            c.text_mid(px(x0 + 12.0), mid, &shown, face, theme::TEXT, false);
++        }
++    }
++
++    // The rows.
++    let right = W - SIDE - 12.0;
++    for (i, row) in m.rows.iter().enumerate().take(ROWS) {
++        let top = list_top + i as f32 * ROW_H;
++        let mid = px(top + ROW_H / 2.0);
++        let picked = m.highlighted == Some(i);
++        if picked {
++            c.shade((p(SIDE), p(top + 1.0), p(W - SIDE), p(top + ROW_H - 1.0)), theme::PINK, theme::CYAN, 0.5, 0.06);
++            c.shade((p(SIDE), p(top + 1.0), p(SIDE + 4.0), p(top + ROW_H - 1.0)), theme::PINK, theme::PINK, 1.0, 1.0);
++        } else {
++            c.shade((p(SIDE), p(top + ROW_H) - hair, p(W - SIDE), p(top + ROW_H)), theme::BORDER, theme::BORDER, 0.9, 0.9);
++        }
++        let face = font(18.0, picked);
++        // From the right: the switch or the arrow, the detail, the key.
++        let mut end = right;
++        match row.kind {
++            ListKind::Toggle(on) => {
++                let (x0, x1) = (right - 44.0, right);
++                let (t0, t1) = (top + ROW_H / 2.0 - 11.0, top + ROW_H / 2.0 + 11.0);
++                if on {
++                    c.round_rect((p(x0), p(t0), p(x1), p(t1)), p(11.0), theme::PINK, theme::CYAN, 1.0, None);
++                    c.round_rect((p(x1 - 19.0), p(t0 + 3.0), p(x1 - 3.0), p(t1 - 3.0)), p(8.0), theme::TEXT, theme::TEXT, 1.0, None);
++                } else {
++                    c.round_rect((p(x0), p(t0), p(x1), p(t1)), p(11.0), theme::MUTED, theme::MUTED, 0.2, None);
++                    c.round_rect((p(x0), p(t0), p(x1), p(t1)), p(11.0), theme::MUTED, theme::MUTED, 1.0, Some(p(1.5)));
++                    c.round_rect((p(x0 + 4.0), p(t0 + 4.0), p(x0 + 18.0), p(t1 - 4.0)), p(7.0), theme::MUTED, theme::MUTED, 1.0, None);
++                }
++                end = x0 - 12.0;
++            }
++            ListKind::Submenu => {
++                let w = c.text_mid(px(right), mid, "›", font(24.0, true), if picked { theme::TEXT } else { theme::MUTED }, true);
++                end = right - w as f32 / k - 12.0;
++            }
++            ListKind::Action => {}
++        }
++        if !row.detail.is_empty() {
++            let detail = c.fitted(&row.detail, font(15.0, false), px(150.0));
++            let w = c.text_mid(px(end), mid, &detail, font(15.0, false), theme::MUTED, true);
++            end -= w as f32 / k + 12.0;
++        }
++        if !row.key.is_empty() {
++            let cap = font(13.0, true);
++            let cap = Face::mono(cap.px as f32, true);
++            let tw = c.text_size(&row.key, cap).0 as f32 / k;
++            let (x0, x1) = (end - tw - 14.0, end);
++            let (t0, t1) = (top + ROW_H / 2.0 - 11.0, top + ROW_H / 2.0 + 11.0);
++            c.round_rect((p(x0), p(t0), p(x1), p(t1)), p(6.0), theme::CYAN, theme::CYAN, 0.14, None);
++            c.round_rect((p(x0), p(t0), p(x1), p(t1)), p(6.0), theme::CYAN, theme::CYAN, 0.9, Some(p(1.2)));
++            c.text_mid(px(x0 + 7.0), mid, &row.key, cap, theme::CYAN, false);
++            end = x0 - 10.0;
++        }
++        let label_x = px(SIDE + 16.0);
++        let room = px(end) - label_x;
++        let label = c.fitted(&row.label, face, room);
++        c.text_mid(label_x, mid, &label, face, if picked { theme::TEXT } else { theme::LABEL }, false);
++    }
++    if m.rows.is_empty() {
++        c.text_mid(px(SIDE + 16.0), px(list_top + ROW_H / 2.0), "Nothing here", font(18.0, false), theme::MUTED, false);
++    }
++
++    // A scroll bar when not every row fits.
++    if m.total > ROWS {
++        let (top, tall) = (list_top, ROWS as f32 * ROW_H);
++        let x = W - SIDE + 5.0;
++        c.round_rect((p(x), p(top), p(x + 3.0), p(top + tall)), p(1.5), theme::BORDER, theme::BORDER, 1.0, None);
++        let part = (tall * ROWS as f32 / m.total as f32).max(14.0);
++        let at = top + (tall - part) * m.first as f32 / (m.total - ROWS) as f32;
++        c.round_rect((p(x - 1.0), p(at), p(x + 4.0), p(at + part)), p(2.5), theme::PINK, theme::CYAN, 1.0, None);
++    }
++
++    // What the row picked does, a note, and the keys.
++    c.shade((p(SIDE), p(list_bottom + 8.0), p(W - SIDE), p(list_bottom + 8.0) + hair), theme::BORDER, theme::BORDER, 1.0, 1.0);
++    let face = font(15.0, false);
++    let mut y = list_bottom + 28.0;
++    for line in wrap(&mut c, &m.description, face, px(W - 2.0 * SIDE - 8.0)).into_iter().take(2) {
++        c.text_mid(px(SIDE + 4.0), px(y), &line, face, theme::LABEL, false);
++        y += 21.0;
++    }
++    if !m.note.is_empty() {
++        let note = c.fitted(&m.note, font(15.0, true), px(W - 2.0 * SIDE - 8.0));
++        c.text_mid(px(SIDE + 4.0), px(list_bottom + 74.0), &note, font(15.0, true), theme::AMBER, false);
++    }
++    c.shade((p(SIDE), p(h - 32.0), p(W - SIDE), p(h - 32.0) + hair), theme::PINK, theme::CYAN, 0.35, 0.35);
++    let hint = c.fitted(&m.hint, font(13.0, false), px(W - 2.0 * SIDE - 8.0));
++    c.text_mid(px(SIDE + 4.0), px(h - 16.0), &hint, font(13.0, false), mix(theme::MUTED, theme::LABEL, 0.3), false);
++
++    Some(Picture { width, height, pixels: c.rgb() })
++}
++
++/// `text` in lines at most `room` pixels wide.
++fn wrap(c: &mut Canvas, text: &str, face: Face, room: i32) -> Vec<String> {
++    let mut lines: Vec<String> = Vec::new();
++    let mut line = String::new();
++    for word in text.split_whitespace() {
++        let tried = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
++        if !line.is_empty() && c.text_size(&tried, face).0 > room {
++            lines.push(std::mem::replace(&mut line, word.to_owned()));
++        } else {
++            line = tried;
++        }
++    }
++    if !line.is_empty() {
++        lines.push(line);
++    }
++    lines
++}
+diff --git a/crates/larp-hle/src/aimzoom.rs b/crates/larp-hle/src/aimzoom.rs
+new file mode 100644
+index 0000000..c9ae43c
+--- /dev/null
++++ b/crates/larp-hle/src/aimzoom.rs
+@@ -0,0 +1,120 @@
++//! The mouse's aim slowed as much as the view zooms in on foot (aiming, a
++//! scope, focus), build 1.0.2.1 only. Added 2026-12-12 for vodka, from our
++//! own larp build (`fov.rs`, 2026-12-09), without its field of view
++//! rows: vodka's mouse look (`mouselook`) scales by the title's look scale
++//! in its `LookInputBlock`, which reads 1 while aiming on foot, so a scope
++//! turned as fast as the normal view and the picture flew past.
++//!
++//! The title keeps the frame of the camera it renders (matrix, then at
++//! `+0x50` the vertical field of view in degrees), copies it each tick and
++//! makes the main viewport from the copy. The one call that does that is
++//! redirected to read that field of view; nothing is written.
++
++use std::sync::atomic::{AtomicU32, Ordering};
++
++use larp_loader::callhook::{self, Regs};
++
++use crate::vehicle::{self, Seat};
++
++/// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
++const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
++
++/// `0x144a24896: call 0x140874e80`, the viewport made from a camera frame
++/// (`rcx` the viewport, `rdx` the frame).
++const VIEWPORT_CALL_SITE: usize = 0x04a2_4896;
++const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
++/// The vertical field of view in a camera frame, degrees (`f32`).
++const FRAME_FOV: usize = 0x50;
++
++/// No view is wider than this, vertical degrees.
++const WIDEST_VERTICAL: f32 = 130.0;
++/// The title's normal view on foot as read in play, vertical degrees: the
++/// mouse's reference.
++const NORMAL_ON_FOOT: f32 = 49.6;
++/// A look scale at or above this is taken as 1 (the normal view's small
++/// changes, running).
++const LOOK_SCALE_FULL: f32 = 0.98;
++/// The least look scale (the narrowest scope).
++const LOOK_SCALE_LEAST: f32 = 0.05;
++
++/// The view shown in the last frame on foot (vertical degrees), `f32` bits;
++/// 0 in a vehicle, a cutscene, out of play, or before the first frame.
++static SHOWN: AtomicU32 = AtomicU32::new(0);
++
++/// How much the view on foot is zoomed in now: the ratio of the tangents of
++/// the half angles of the view shown and the normal view, so that a turn
++/// moves the picture's centre as fast as it does without the zoom. 1 when
++/// not zoomed in, in a vehicle, in a cutscene, or before the first frame
++/// (or on another build).
++pub fn zoom_look_scale() -> f32 {
++    look_scale(f32::from_bits(SHOWN.load(Ordering::Relaxed)), NORMAL_ON_FOOT)
++}
++
++fn look_scale(shown: f32, normal: f32) -> f32 {
++    if !(1.0..WIDEST_VERTICAL).contains(&shown) || !(1.0..=WIDEST_VERTICAL).contains(&normal) {
++        return 1.0;
++    }
++    let scale = (shown.to_radians() / 2.0).tan() / (normal.to_radians() / 2.0).tan();
++    if !scale.is_finite() || scale >= LOOK_SCALE_FULL {
++        return 1.0;
++    }
++    scale.max(LOOK_SCALE_LEAST)
++}
++
++/// On foot in play, with the gameplay camera (not a cutscene's).
++fn on_foot() -> bool {
++    vehicle::playing() && !vehicle::is_cinematic_camera_active() && vehicle::seat() == Seat::None
++}
++
++/// Before the viewport is made: the camera frame's field of view read.
++unsafe extern "C" fn making_viewport(regs: *mut Regs) {
++    // SAFETY: `callhook`'s saved registers.
++    let frame = unsafe { (*regs).rdx } as usize;
++    if frame == 0 {
++        return;
++    }
++    // SAFETY: the call's second argument, the title's local copy of the camera frame.
++    let fov = unsafe { ((frame + FRAME_FOV) as *const f32).read_unaligned() };
++    let shown = match std::panic::catch_unwind(on_foot) {
++        Ok(true) if fov.is_finite() => fov.to_bits(),
++        _ => 0,
++    };
++    SHOWN.store(shown, Ordering::Relaxed);
++}
++
++/// Redirects the call that makes the main viewport, if the image is build
++/// 1.0.2.1 (`blake3_hex`).
++///
++/// # Safety
++/// `base` is the mapped title image and no title thread runs yet.
++pub unsafe fn install(blake3_hex: &str, base: usize) {
++    if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
++        tracing::warn!("aim zoom: not for this build, the aim keeps the title's speed when zoomed in");
++        return;
++    }
++    // SAFETY: the caller's promise; the bytes are checked to be that call first.
++    match unsafe { callhook::redirect_call(base + VIEWPORT_CALL_SITE, base + VIEWPORT_FROM_FRAME, making_viewport) } {
++        Ok(()) => tracing::info!("aim zoom: hook installed (the mouse slows as much as the view zooms in on foot)"),
++        Err(e) => tracing::warn!(error = %e, "aim zoom: not hooked, the aim keeps the title's speed when zoomed in"),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_mouse_slows_as_much_as_the_view_zooms_in() {
++        assert_eq!(look_scale(NORMAL_ON_FOOT, NORMAL_ON_FOOT), 1.0);
++        assert_eq!(look_scale(50.0, NORMAL_ON_FOOT), 1.0, "wider: no faster");
++        assert_eq!(look_scale(49.0, NORMAL_ON_FOOT), 1.0, "a small change: none");
++        assert_eq!(look_scale(0.0, NORMAL_ON_FOOT), 1.0, "no frame yet, a vehicle");
++        let aiming = look_scale(35.0, NORMAL_ON_FOOT);
++        let expected = (17.5f32.to_radians().tan()) / ((NORMAL_ON_FOOT / 2.0).to_radians().tan());
++        assert!((aiming - expected).abs() < 1e-4, "{aiming}");
++        let scope = look_scale(18.0, NORMAL_ON_FOOT);
++        assert!(scope < aiming && scope > LOOK_SCALE_LEAST, "{scope}");
++        assert_eq!(look_scale(0.5, NORMAL_ON_FOOT), 1.0, "not a view");
++        assert_eq!(look_scale(1.0, NORMAL_ON_FOOT), LOOK_SCALE_LEAST);
++    }
++}
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index 528c71e..2b5af37 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -11,6 +11,7 @@
+ //! Resolution order for every import: an implementation in [`modules`],
+ //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+ 
++pub mod aimzoom;
+ pub mod firstperson;
+ mod host;
+ pub mod modules;
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 21ae8a8..5a14f49 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
+ use super::xgameruntime::{HRESULT, S_OK};
+ use crate::{HleExport, HleModule};
+ 
++mod evail;
+ mod feedback;
+ mod haptics;
+ pub(crate) mod menumouse;
+@@ -39,6 +40,8 @@ pub mod playstation;
+ mod ps5_trigger;
+ mod taps;
+ mod touchpad;
++pub use evail::hold_place as hold_evail_place;
++pub use evail::install as install_evail;
+ pub(crate) use feedback::set_feedback_strength;
+ use feedback::{Feedback, Motors};
+ pub(crate) use mnk::aim_settings;
+@@ -599,10 +602,13 @@ fn menu_input(
+         pad.buttons &= !(VIEW | MENU);
+     }
+     mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
+-    mnk::MENU_OPEN.store(taken, Ordering::Release);
++    // Evail's menu (F4, added 2026-12-12) keeps the flag up while it has the input
++    // (`evail::input`, run next), so that the mouse and the wheel stay off the title.
++    let evail_open = evail::TAKING.load(Ordering::Relaxed);
++    mnk::MENU_OPEN.store(taken || evail_open, Ordering::Release);
+     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
+     let holding = larp_gpu::pipeline::holding_input();
+-    larp_gpu::framewarp::set_menu_locked(taken || holding);
++    larp_gpu::framewarp::set_menu_locked(taken || holding || evail_open);
+     if taken {
+         (PadState::default(), Vec::new())
+     } else {
+@@ -1786,7 +1792,8 @@ impl Hub {
+             Default::default()
+         };
+         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
+-        let (pad, keys) = menu_input(host_pad, perf_key(keys), back, chord);
++        // Evail (F4) after the F10 menu; while its menu is open it owns the input too.
++        let (pad, keys) = evail::input(menu_input(host_pad, perf_key(keys), back, chord));
+         let events = self.state().poll(&self.devices, pad, keys);
+         stats::polled();
+         self.deliver(events);
+diff --git a/crates/larp-hle/src/modules/gameinput/evail.rs b/crates/larp-hle/src/modules/gameinput/evail.rs
+new file mode 100644
+index 0000000..18fcd82
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/evail.rs
+@@ -0,0 +1,1178 @@
++//! Evail, the mod menu (added 2026-12-06; into vodka v0.6.3 on 2026-12-12, from the
++//! Grimmzy 2.0 port, which also reads bindings.ini): the Z-ROX 0.2.7 trainer (GPL-3.0-or-later,
++//! as larp), its menu drawn by larp in Darner's look at the left of the picture.
++//!
++//! `bin\evail.bin` (made by `evail-pack` from the Evail source) holds the trainer linked
++//! for a few places after the title's image. Before the title's first instruction [`install`]
++//! maps it at the first of those that is free, rebases its pointers and puts the trainer's
++//! detour on the title's pad-input function, as the Z-ROX injector does in a running game. Then
++//! it makes the page the trainer looks for (`0x5A52_4F58_0000`, version 2: the host draws).
++//!
++//! Each input poll [`input`] gives the trainer F4 (open and close) and, while its menu is open,
++//! the arrows, Enter, Escape, Backspace, letters and digits, and the pad's d-pad, A, B and
++//! shoulders; the title then gets pads at rest and no keys. Tab on a row asks for a key that
++//! runs that row from then on with the menu closed (the title does not get that key; a key the
++//! title has in bindings.ini is asked about first): `evail-keys.ini` in the play folder keeps
++//! them (an older `evail-taster.ini` is still used). A play folder without either gets the
++//! vehicle rows on the digits 1-7 that bindings.ini leaves free. What the menu shows comes back as text on
++//! the page and is drawn by `larp_gpu::overlay::show_list`.
++
++use std::collections::VecDeque;
++use std::ffi::c_void;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::{Mutex, OnceLock, PoisonError};
++use std::time::{Duration, Instant};
++
++use larp_gpu::overlay::{ListKind, ListMenu, ListRow};
++use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
++use windows_sys::Win32::System::Memory::{
++    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS,
++    PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
++};
++use windows_sys::Win32::System::Threading::GetCurrentProcess;
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
++
++use super::{A, B, DOWN, KeyState, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP};
++
++// ---- The shared page (the trainer's `pad_share`) ------------------------
++
++const PAGE: usize = 0x5A52_4F58_0000;
++const PAGE_SIZE: usize = 0x1_0000;
++const MAGIC: u32 = 0x5A52_4F58;
++const VERSION: usize = 4;
++const MENU_OPEN: usize = 12;
++const HEARTBEAT: usize = 16;
++const RING_HEAD: usize = 32;
++const RING_TAIL: usize = 36;
++const RING: usize = 64;
++const RING_LEN: u32 = 64;
++const PATH_SEQ: usize = 320;
++const PATH_ACK: usize = 324;
++const PATH_LEN: usize = 328;
++const PATH_TEXT: usize = 512;
++const PATH_MAX: usize = 1024;
++const VIEW_SEQ: usize = 2048;
++const VIEW_LEN: usize = 2052;
++const VIEW_TEXT: usize = 2056;
++const VIEW_MAX: usize = PAGE_SIZE - VIEW_TEXT;
++// The speedometer (2026-12-14, zrox `pad_share::write_speed`): a count the trainer raises at each
++// write, 1 in a vehicle with the speedometer on, and the speed in cm/s.
++const SPEED_BEAT: usize = 1600;
++const SPEED_SHOW: usize = 1604;
++const SPEED_CMS: usize = 1608;
++// Second version (2026-12-14, zrox `pad_share::write_reading`): what the vehicle is and does.
++const SPEED_KIND: usize = 1612;
++const SPEED_TOP: usize = 1616;
++const SPEED_HEIGHT: usize = 1620;
++const SPEED_ALT: usize = 1624;
++const SPEED_CLIMB: usize = 1628;
++const SPEED_HEADING: usize = 1632;
++const SPEED_GEAR: usize = 1636;
++// Gear and revs (2026-12-14 evening, found by test drives): the engine's speed in whole rpm
++// (u32::MAX unknown) and its redline (rpm, 0 unknown; an older Evail leaves it 0).
++const SPEED_RPM: usize = 1640;
++const SPEED_FLAGS: usize = 1644;
++const SPEED_NAME_LEN: usize = 1648;
++const SPEED_NAME: usize = 1652;
++const SPEED_NAME_MAX: usize = 64;
++// The key panel (2026-12-14): the vehicle functions on (the trainer's functions.rs bits).
++const SPEED_FUNCS: usize = 1716;
++const SPEED_REDLINE: usize = 1720;
++/// How the trainer's menu is drawn (zrox `speedo::menu_look`): 0 Evail's list at the left, 1 Evail
++/// Speedometer's small menu above the gauge. Written before each heartbeat (2026-12-15).
++const MENU_LOOK: usize = 1724;
++/// d-pad left held this long: the game's vehicle menu is open (a tap changes the station).
++const VEHICLE_MENU_HOLD: Duration = Duration::from_millis(250);
++/// The speedometer's count stood still this long: hidden (a load, the pause menu).
++const SPEED_STALE: Duration = Duration::from_millis(1000);
++const INPUT_KEY: u32 = 0;
++const INPUT_TOGGLE: u32 = 1;
++/// Between the labels of a menu path.
++const SEP: char = '\u{1f}';
++
++/// The trainer is in and the page made.
++static ON: AtomicBool = AtomicBool::new(false);
++/// The play folder's `evail-keys.ini` (or its older `evail-taster.ini`).
++static KEYS_FILE: OnceLock<PathBuf> = OnceLock::new();
++
++fn word(offset: usize) -> &'static AtomicU32 {
++    // SAFETY: only called with `ON` set: the page is committed read-write for the life of the
++    // process, and `offset` is inside it.
++    unsafe { &*((PAGE + offset) as *const AtomicU32) }
++}
++
++// ---- Putting the trainer in -----------------------------------------------
++
++/// Maps the trainer of `bin\evail.bin` into the title's image at `base` and makes the page.
++/// Called before the title runs; `LARP_EVAIL=0` leaves it out.
++pub fn install(base: usize) {
++    if std::env::var_os("LARP_EVAIL").is_some_and(|v| v == "0") {
++        tracing::info!("evail: off (LARP_EVAIL=0)");
++        return;
++    }
++    let Some(bin) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) else { return };
++    let file = bin.join("evail.bin");
++    let bytes = match std::fs::read(&file) {
++        Ok(b) => b,
++        Err(e) => {
++            tracing::info!("evail: {} not read ({e}); no Evail", file.display());
++            return;
++        }
++    };
++    let packs = match parse_packs(&bytes) {
++        Ok(p) => p,
++        Err(e) => {
++            tracing::warn!("evail: {}: {e}; no Evail", file.display());
++            return;
++        }
++    };
++    // The title's own header, where it is mapped: its time stamp and size name the build.
++    let header = image_header(base);
++    let mut why = Vec::new();
++    let mut placed = None;
++    for p in &packs {
++        if let Some((stamp, size)) = header {
++            if (stamp, size) != (p.timestamp, p.size_of_image) {
++                why.push(format!("built for the image {:#x}/{:#x}, this is {stamp:#x}/{size:#x}", p.timestamp, p.size_of_image));
++                continue;
++            }
++        }
++        // SAFETY: the title's image is mapped at `base` and none of its code runs yet.
++        match unsafe { place(p, base) } {
++            Ok(()) => {
++                placed = Some(p.section_rva);
++                break;
++            }
++            Err(e) => why.push(format!("title+{:#x}: {e}", p.section_rva)),
++        }
++    }
++    let Some(rva) = placed else {
++        tracing::warn!("evail: the trainer not put in ({}); no Evail", why.join("; "));
++        return;
++    };
++    // SAFETY: a fresh reservation at a fixed address; nothing else uses it.
++    let page = unsafe { VirtualAlloc(PAGE as *const c_void, PAGE_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
++    if page as usize != PAGE {
++        tracing::warn!("evail: the shared page at {PAGE:#x} not made; the trainer has no menu");
++        return;
++    }
++    ON.store(true, Ordering::Release);
++    word(VERSION).store(2, Ordering::Release);
++    word(0).store(MAGIC, Ordering::Release);
++    // evail-keys.ini where bindings.ini goes: one up when vodka.exe sits in a bin folder, else
++    // beside it (the published vodka); a play folder from before 2026-12-15 keeps its
++    // evail-taster.ini.
++    let in_bin = bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"));
++    let play = if in_bin { bin.parent().unwrap_or(&bin) } else { &bin };
++    let old = play.join("evail-taster.ini");
++    let keys_file = if !play.join("evail-keys.ini").exists() && old.exists() { old } else { play.join("evail-keys.ini") };
++    let _ = KEYS_FILE.set(keys_file.clone());
++    let bound = load_keys(&keys_file);
++    tracing::info!(
++        "evail: the trainer at title+{rva:#x}; F4 opens the menu; {} key(s) from {}",
++        bound.len(),
++        keys_file.display()
++    );
++    lock().keys = bound;
++}
++
++/// The place held from the start, address and size ([`hold_place`]).
++static HELD: Mutex<Option<(usize, usize)>> = Mutex::new(None);
++
++/// What is at `at`, for the log.
++fn occupant(at: usize) -> String {
++    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++    // SAFETY: a plain query into our own process.
++    if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
++        return "not queried".into();
++    }
++    format!(
++        "allocation {:#x}, region {:#x} of {:#x} bytes, state {:#x}, type {:#x}",
++        info.AllocationBase as usize, info.BaseAddress as usize, info.RegionSize, info.State, info.Type
++    )
++}
++
++/// Holds (reserves) the first free place of `bin\evail.bin` after the title's image as soon as
++/// the image is mapped, for [`install`] to commit later (added 2026-12-12 for vodka: by the time
++/// the hooks are in, vodka's own memory had taken every place: "that place is taken" five times).
++pub fn hold_place(base: usize) {
++    if std::env::var_os("LARP_EVAIL").is_some_and(|v| v == "0") {
++        return;
++    }
++    let Some(file) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("evail.bin"))) else { return };
++    let Ok(bytes) = std::fs::read(&file) else { return };
++    let Ok(packs) = parse_packs(&bytes) else { return };
++    let header = image_header(base);
++    for p in &packs {
++        if header.is_some_and(|h| h != (p.timestamp, p.size_of_image)) {
++            continue;
++        }
++        let at = base + p.section_rva as usize;
++        let size = p.section.len().next_multiple_of(0x1000);
++        // SAFETY: a reservation at a fixed address; it fails if anything is there.
++        let mem = unsafe { VirtualAlloc(at as *const c_void, size, MEM_RESERVE, PAGE_READWRITE) };
++        if mem as usize == at {
++            *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some((at, size));
++            tracing::info!("evail: title+{:#x} held from the start for the trainer", p.section_rva);
++            return;
++        }
++        if !mem.is_null() {
++            // SAFETY: ours, just made.
++            unsafe { VirtualFree(mem, 0, MEM_RELEASE) };
++        }
++        tracing::info!("evail: title+{:#x} taken already at the start ({})", p.section_rva, occupant(at));
++    }
++}
++
++struct Pack<'a> {
++    section_rva: u32,
++    size_of_image: u32,
++    timestamp: u32,
++    image_base: u64,
++    hook_site: u32,
++    hook_old: &'a [u8],
++    hook_new: &'a [u8],
++    relocs: Vec<u32>,
++    section: &'a [u8],
++}
++
++fn parse_packs(b: &[u8]) -> Result<Vec<Pack<'_>>, String> {
++    struct R<'a>(&'a [u8], usize);
++    impl<'a> R<'a> {
++        fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
++            let s = self.0.get(self.1..self.1 + n).ok_or("the file ends early")?;
++            self.1 += n;
++            Ok(s)
++        }
++        fn u32(&mut self) -> Result<u32, String> {
++            Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
++        }
++        fn u64(&mut self) -> Result<u64, String> {
++            Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
++        }
++    }
++    let mut r = R(b, 0);
++    if r.take(8)? != b"EVAILPK1" {
++        return Err("not an Evail file".into());
++    }
++    let count = r.u32()?;
++    let mut out = Vec::new();
++    for _ in 0..count.min(16) {
++        let section_rva = r.u32()?;
++        let size_of_image = r.u32()?;
++        let timestamp = r.u32()?;
++        let image_base = r.u64()?;
++        let hook_site = r.u32()?;
++        let hook_len = r.u32()? as usize;
++        if hook_len > 64 {
++            return Err("a hook too long".into());
++        }
++        let hook_old = r.take(hook_len)?;
++        let hook_new = r.take(hook_len)?;
++        let n = r.u32()? as usize;
++        let relocs = (0..n).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
++        let len = r.u32()? as usize;
++        let section = r.take(len)?;
++        out.push(Pack { section_rva, size_of_image, timestamp, image_base, hook_site, hook_old, hook_new, relocs, section });
++    }
++    Ok(out)
++}
++
++/// Whether `len` bytes at `at` are committed and readable.
++fn readable(at: usize, len: usize) -> bool {
++    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++    // SAFETY: a plain query into our own process.
++    let got = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
++    got != 0
++        && info.State == MEM_COMMIT
++        && info.Protect & 0x101 == 0 // PAGE_NOACCESS, PAGE_GUARD
++        && at + len <= info.BaseAddress as usize + info.RegionSize
++}
++
++/// The time stamp and size of image of the PE header mapped at `base`, when one is there.
++fn image_header(base: usize) -> Option<(u32, u32)> {
++    let read = |at: usize| -> Option<u32> {
++        readable(at, 4).then(|| unsafe { std::ptr::read_unaligned(at as *const u32) })
++    };
++    if read(base)? & 0xFFFF != 0x5A4D {
++        return None;
++    }
++    let nt = base + read(base + 0x3C)? as usize;
++    if read(nt)? != 0x4550 {
++        return None;
++    }
++    Some((read(nt + 8)?, read(nt + 24 + 56)?))
++}
++
++/// Maps the section of `p` at its place after the image and puts its detour in.
++///
++/// # Safety
++/// The title's image of the build `p` was linked for is mapped at `base`, and none of its code
++/// runs.
++unsafe fn place(p: &Pack<'_>, base: usize) -> Result<(), String> {
++    let site = base + p.hook_site as usize;
++    let len = p.hook_old.len();
++    if !readable(site, len) {
++        return Err("the hooked function is not mapped".into());
++    }
++    // SAFETY: readable, checked above.
++    let now = unsafe { std::slice::from_raw_parts(site as *const u8, len) };
++    if now != p.hook_old {
++        return Err(format!("the bytes at title+{:#x} are not the ones the trainer was linked against", p.hook_site));
++    }
++    let at = base + p.section_rva as usize;
++    let size = p.section.len().next_multiple_of(0x1000);
++    // SAFETY: a reservation at a fixed address; it fails if anything is there.
++    let mut mem = unsafe { VirtualAlloc(at as *const c_void, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
++    if mem as usize != at {
++        if !mem.is_null() {
++            // SAFETY: ours, just made.
++            unsafe { VirtualFree(mem, 0, MEM_RELEASE) };
++        }
++        // The place held from the start ([`hold_place`]): committed inside that reservation.
++        let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|(h, s)| h == at && s >= size);
++        mem = if held {
++            // SAFETY: our reservation at `at`, at least `size` bytes.
++            unsafe { VirtualAlloc(at as *const c_void, size, MEM_COMMIT, PAGE_READWRITE) }
++        } else {
++            std::ptr::null_mut()
++        };
++        if mem as usize != at {
++            return Err(format!("that place is taken ({})", occupant(at)));
++        }
++    }
++    // SAFETY: `size` bytes at `at` are ours and writable.
++    unsafe { std::ptr::copy_nonoverlapping(p.section.as_ptr(), at as *mut u8, p.section.len()) };
++    let delta = (base as u64).wrapping_sub(p.image_base);
++    let (lo, hi) = (p.section_rva as usize, p.section_rva as usize + p.section.len());
++    for &r in &p.relocs {
++        let r = r as usize;
++        if r < lo || r + 8 > hi {
++            // SAFETY: ours.
++            unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
++            return Err(format!("a pointer at title+{r:#x} is outside the trainer"));
++        }
++        let ptr = (base + r) as *mut u64;
++        // SAFETY: inside the section just copied.
++        unsafe { ptr.write_unaligned(ptr.read_unaligned().wrapping_add(delta)) };
++    }
++    let mut old: PAGE_PROTECTION_FLAGS = 0;
++    // SAFETY: ours; the trainer's code and its statics share the section.
++    if unsafe { VirtualProtect(at as *const c_void, size, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
++        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
++        return Err("the trainer's memory cannot be made executable".into());
++    }
++    // The detour: the bytes the linker wrote at the function's start.
++    // SAFETY: the title's code, mapped; no title code runs yet.
++    unsafe {
++        if VirtualProtect(site as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
++            VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
++            return Err("the title's code cannot be written".into());
++        }
++        std::ptr::copy_nonoverlapping(p.hook_new.as_ptr(), site as *mut u8, len);
++        let mut was: PAGE_PROTECTION_FLAGS = 0;
++        VirtualProtect(site as *const c_void, len, old, &mut was);
++        FlushInstructionCache(GetCurrentProcess(), site as *const c_void, len);
++    }
++    Ok(())
++}
++
++// ---- The page's traffic -----------------------------------------------
++
++fn push(entry: u32) {
++    let head = word(RING_HEAD).load(Ordering::Acquire);
++    let tail = word(RING_TAIL).load(Ordering::Acquire);
++    if head.wrapping_sub(tail) >= RING_LEN {
++        return;
++    }
++    word(RING + 4 * (head % RING_LEN) as usize).store(entry, Ordering::Release);
++    word(RING_HEAD).store(head.wrapping_add(1), Ordering::Release);
++}
++
++/// Hands the trainer a menu path to run; false while it has not taken the last one.
++fn send_path(path: &str) -> bool {
++    let seq = word(PATH_SEQ).load(Ordering::Acquire);
++    if seq != word(PATH_ACK).load(Ordering::Acquire) {
++        return false;
++    }
++    let bytes = &path.as_bytes()[..path.len().min(PATH_MAX)];
++    // SAFETY: inside the page; the trainer reads it only after the sequence moves.
++    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (PAGE + PATH_TEXT) as *mut u8, bytes.len()) };
++    word(PATH_LEN).store(bytes.len() as u32, Ordering::Release);
++    word(PATH_SEQ).store(seq.wrapping_add(1), Ordering::Release);
++    true
++}
++
++/// What the menu shows, when it changed since `seen` (its sequence number).
++fn read_view(seen: u32) -> Option<(u32, String)> {
++    for _ in 0..8 {
++        let before = word(VIEW_SEQ).load(Ordering::Acquire);
++        if before % 2 == 1 {
++            std::hint::spin_loop();
++            continue;
++        }
++        if before == seen {
++            return None;
++        }
++        let len = (word(VIEW_LEN).load(Ordering::Acquire) as usize).min(VIEW_MAX);
++        let mut bytes = vec![0u8; len];
++        for (i, b) in bytes.iter_mut().enumerate() {
++            // SAFETY: inside the page; a torn copy is thrown away below.
++            *b = unsafe { std::ptr::read_volatile((PAGE + VIEW_TEXT + i) as *const u8) };
++        }
++        std::sync::atomic::fence(Ordering::Acquire);
++        if word(VIEW_SEQ).load(Ordering::Acquire) == before {
++            return Some((before, String::from_utf8_lossy(&bytes).into_owned()));
++        }
++    }
++    None
++}
++
++#[derive(Default, Clone)]
++struct View {
++    open: bool,
++    title: String,
++    search: Option<String>,
++    position: usize,
++    count: usize,
++    highlighted: Option<usize>,
++    description: String,
++    prefix: Vec<String>,
++    rows: Vec<(ListKind, String, String)>,
++}
++
++fn parse_view(text: &str) -> View {
++    let mut v = View::default();
++    for line in text.lines() {
++        let mut f = line.split('\t');
++        let field = |s: Option<&str>| s.unwrap_or("").to_owned();
++        match f.next() {
++            Some("O") => v.open = f.next() == Some("1"),
++            Some("T") => v.title = field(f.next()),
++            Some("S") => v.search = Some(field(f.next())),
++            Some("C") => {
++                v.position = f.next().and_then(|n| n.parse().ok()).unwrap_or(0);
++                v.count = f.next().and_then(|n| n.parse().ok()).unwrap_or(0);
++            }
++            Some("H") => v.highlighted = f.next().and_then(|n| n.parse::<i64>().ok()).and_then(|n| usize::try_from(n).ok()),
++            Some("D") => v.description = field(f.next()),
++            Some("Q") => v.prefix = f.next().unwrap_or("").split(SEP).filter(|l| !l.is_empty()).map(str::to_owned).collect(),
++            Some("R") => {
++                let kind = match f.next() {
++                    Some("s") => ListKind::Submenu,
++                    Some("t0") => ListKind::Toggle(false),
++                    Some("t1") => ListKind::Toggle(true),
++                    _ => ListKind::Action,
++                };
++                let label = field(f.next());
++                let detail = field(f.next());
++                v.rows.push((kind, label, detail));
++            }
++            _ => {}
++        }
++    }
++    v
++}
++
++impl View {
++    /// The menu path of row `i` of those shown.
++    fn path(&self, i: usize) -> Option<String> {
++        let (_, label, _) = self.rows.get(i)?;
++        let mut all = self.prefix.clone();
++        all.push(label.clone());
++        Some(all.join(&SEP.to_string()))
++    }
++}
++
++// ---- Keys ---------------------------------------------------------------
++
++const F4: u8 = 0x73;
++const TAB: u8 = 0x09;
++const ENTER: u8 = 0x0D;
++const ESC: u8 = 0x1B;
++const BACKSPACE: u8 = 0x08;
++const DELETE: u8 = 0x2E;
++/// Keys the menu itself or larp uses, which no row can have.
++const RESERVED: [u8; 26] = [
++    F4, 0x71, 0x76, 0x77, 0x78, 0x79, // F4, F2 (Grimmzy: frees the mouse), F7 and F8 (diagnostics), F9 (panel), F10 (larp's menu)
++    TAB, ENTER, ESC, BACKSPACE, DELETE, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, // the menu's
++    0xBB, 0x6B, 0xBD, 0x6D, // + and - (mouse speed)
++    0x10, 0x11, 0x12, 0x5B, 0x5C, // Shift, Ctrl, Alt, the Windows keys
++];
++/// Keys the menu takes while open (the trainer's `Input::from_key`), repeated while held.
++const REPEATS: [u8; 4] = [0x26, 0x28, 0x21, 0x22];
++
++const NAMES: [(u8, &str); 27] = [
++    (0x08, "Backspace"),
++    (0x09, "Tab"),
++    (0x0D, "Enter"),
++    (0x13, "Pause"),
++    (0x14, "CapsLock"),
++    (0x1B, "Esc"),
++    (0x20, "Space"),
++    (0x21, "PageUp"),
++    (0x22, "PageDown"),
++    (0x23, "End"),
++    (0x24, "Home"),
++    (0x25, "Left"),
++    (0x26, "Up"),
++    (0x27, "Right"),
++    (0x28, "Down"),
++    (0x2D, "Insert"),
++    (0x2E, "Delete"),
++    (0x6A, "Num*"),
++    (0x6B, "Num+"),
++    (0x6D, "Num-"),
++    (0x6E, "NumDel"),
++    (0x6F, "Num/"),
++    (0xBC, "Comma"),
++    (0xBE, "Period"),
++    (0xBD, "Minus"),
++    (0xBB, "Plus"),
++    (0x10, "Shift"),
++];
++
++/// The character a key types on this keyboard (Ø on a Norwegian one), if any.
++fn typed(vk: u8) -> Option<char> {
++    // SAFETY: a plain query.
++    let c = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_CHAR) };
++    if c == 0 || c & 0x8000_0000 != 0 {
++        return None;
++    }
++    char::from_u32(c).filter(|c| !c.is_control() && !c.is_whitespace()).map(|c| c.to_uppercase().next().unwrap_or(c))
++}
++
++/// A key's name, for the file and the key cap.
++fn key_name(vk: u8) -> String {
++    match vk {
++        b'0'..=b'9' | b'A'..=b'Z' => char::from(vk).to_string(),
++        0x70..=0x87 => format!("F{}", vk - 0x6F),
++        0x60..=0x69 => format!("Num{}", vk - 0x60),
++        _ => match NAMES.iter().find(|(v, _)| *v == vk) {
++            Some((_, n)) => (*n).to_owned(),
++            None => typed(vk).map(String::from).unwrap_or_else(|| format!("0x{vk:02X}")),
++        },
++    }
++}
++
++fn parse_key(name: &str) -> Option<u8> {
++    let name = name.trim();
++    let upper = name.to_uppercase();
++    if let Some(hex) = upper.strip_prefix("0X") {
++        return u8::from_str_radix(hex, 16).ok().filter(|v| *v > 0 && *v < 255);
++    }
++    let mut chars = upper.chars();
++    if let (Some(c), None) = (chars.next(), chars.next()) {
++        if c.is_ascii_alphanumeric() {
++            return Some(c as u8);
++        }
++        return (0xBA..=0xE2).find(|&vk| typed(vk) == Some(c));
++    }
++    if let Some(n) = upper.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=24).contains(n)) {
++        return Some(0x6F + n);
++    }
++    if let Some(n) = upper.strip_prefix("NUM").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n <= 9) {
++        return Some(0x60 + n);
++    }
++    NAMES.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(vk, _)| *vk)
++}
++
++const FILE_HEAD: &str = "\
++# Evail: keys for menu rows (F4 opens the menu).
++# Set them in the game: F4, go to a row, press Tab and then the key you want.
++# Tab and then Backspace removes the key. You can also write them here:
++#   KEY = Page > Row   (the speedometer's menu: KEY = Row)
++";
++
++/// Reads the bindings: key, then the menu path (labels split by `>`).
++fn load_keys(file: &PathBuf) -> Vec<(u8, String)> {
++    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
++    let mut out: Vec<(u8, String)> = Vec::new();
++    for (i, line) in text.lines().enumerate() {
++        let line = line.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
++        let Some((key, path)) = line.split_once('=') else { continue };
++        let Some(vk) = parse_key(key).filter(|vk| !RESERVED.contains(vk)) else {
++            tracing::warn!("evail: {} line {}: no key {:?} for a row", file.display(), i + 1, key.trim());
++            continue;
++        };
++        let labels: Vec<&str> = path.split('>').map(str::trim).filter(|l| !l.is_empty()).collect();
++        if labels.is_empty() {
++            continue;
++        }
++        out.retain(|(k, _)| *k != vk);
++        out.push((vk, labels.join(&SEP.to_string())));
++    }
++    out
++}
++
++fn save_keys(keys: &[(u8, String)]) -> bool {
++    let Some(file) = KEYS_FILE.get() else { return false };
++    let mut text = FILE_HEAD.to_owned();
++    for (vk, path) in keys {
++        text.push_str(&format!("{} = {}\n", key_name(*vk), path.replace(SEP, " > ")));
++    }
++    match std::fs::write(file, text) {
++        Ok(()) => true,
++        Err(e) => {
++            tracing::warn!("evail: {} not written: {e}", file.display());
++            false
++        }
++    }
++}
++
++// ---- Each poll ------------------------------------------------------------
++
++#[derive(Default)]
++struct State {
++    /// The trainer's heartbeat, and when it last moved.
++    beat: u32,
++    beat_at: Option<Instant>,
++    view_seq: u32,
++    view: View,
++    /// Keys (and pad buttons as keys) held at the last poll.
++    held: Vec<u8>,
++    repeat: Option<(u8, Instant)>,
++    /// Asking for a key for this row: its path and label.
++    binding: Option<(String, String)>,
++    /// While asking for a key: one the game has, pressed once; pressed again, the row takes it.
++    confirm: Option<u8>,
++    note: Option<(String, Instant)>,
++    /// [`first_look`] ran, and what it has to say when the menu first opens.
++    checked: bool,
++    start_note: Option<String>,
++    /// Held as the menu closed: the title does not get them until let go.
++    swallow: Vec<u8>,
++    pad_swallow: u32,
++    was_taking: bool,
++    shown: Option<ListMenu>,
++    keys: Vec<(u8, String)>,
++    pending: VecDeque<String>,
++    /// The speedometer's count when it last changed, the reading then, and the gauge shown
++    /// (None: hidden).
++    speed_beat: u32,
++    speed_at: Option<Instant>,
++    speed_read: Option<larp_gpu::overlay::gauge::Gauge>,
++    speed_shown: Option<larp_gpu::overlay::gauge::Gauge>,
++    /// The game's own keys in the key panel for the vehicle kind shown (looked up once a vehicle;
++    /// again after the gauge was hidden, so keys changed on foot show).
++    speed_keys: Option<(u32, Vec<larp_gpu::overlay::gauge::Hint>)>,
++    /// Since when d-pad left is held (the game's vehicle menu).
++    menu_held: Option<Instant>,
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++struct Guard(std::sync::MutexGuard<'static, Option<State>>);
++impl std::ops::Deref for Guard {
++    type Target = State;
++    fn deref(&self) -> &State {
++        self.0.as_ref().unwrap()
++    }
++}
++impl std::ops::DerefMut for Guard {
++    fn deref_mut(&mut self) -> &mut State {
++        self.0.as_mut().unwrap()
++    }
++}
++
++fn lock() -> Guard {
++    let mut g = STATE.lock().unwrap_or_else(PoisonError::into_inner);
++    if g.is_none() {
++        *g = Some(State::default());
++    }
++    Guard(g)
++}
++
++/// The trainer's heartbeat stood still this long: it is not running (a load, a pause).
++const STALE: Duration = Duration::from_millis(1500);
++const REPEAT_FIRST: Duration = Duration::from_millis(350);
++const REPEAT_NEXT: Duration = Duration::from_millis(90);
++const NOTE_FOR: Duration = Duration::from_secs(3);
++
++/// Pad buttons that work the menu, as the keys they stand for.
++const PAD_KEYS: [(u32, u8); 6] = [(UP, 0x26), (DOWN, 0x28), (A, ENTER), (B, ESC), (LEFT_SHOULDER, 0x21), (RIGHT_SHOULDER, 0x22)];
++
++/// vodka (as Grimmzy 2.0): the poll joins the host's pads into one before the menus see it.
++type Polled = (PadState, Vec<KeyState>);
++
++/// The menu had the input at the last poll. The F10 menu's share of the poll
++/// (`menu_input`) keeps `mnk::MENU_OPEN` set while this is, so that the mouse and the wheel
++/// stay off the title without a gap between the two stores.
++pub(super) static TAKING: AtomicBool = AtomicBool::new(false);
++
++/// Evail's share of a poll: F4, the menu's keys while it is open (then the title gets a pad at
++/// rest and no keys) and the rows' keys while it is closed.
++pub(super) fn input((mut pad, mut keys): Polled) -> Polled {
++    if !ON.load(Ordering::Acquire) {
++        return (pad, keys);
++    }
++    let now = Instant::now();
++    let mut s = lock();
++    let beat = word(HEARTBEAT).load(Ordering::Acquire);
++    if beat != s.beat || s.beat_at.is_none() && beat != 0 {
++        s.beat = beat;
++        s.beat_at = Some(now);
++    }
++    let alive = s.beat_at.is_some_and(|t| now.duration_since(t) < STALE);
++    if let Some((seq, text)) = read_view(s.view_seq) {
++        s.view_seq = seq;
++        s.view = parse_view(&text);
++    }
++    let open = alive && word(MENU_OPEN).load(Ordering::Acquire) != 0 && s.view.open;
++    if alive && !s.checked {
++        s.checked = true;
++        first_look(&mut s);
++    }
++    if open && let Some(text) = s.start_note.take() {
++        s.note = Some((text, now + Duration::from_secs(12)));
++    }
++
++    // What is held: the keys, and the pads' menu buttons as keys.
++    let mut held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
++    let pad_buttons = pad.buttons;
++    for (bit, vk) in PAD_KEYS {
++        if pad.buttons & bit != 0 {
++            held.push(vk);
++        }
++    }
++    if pad.left_y > 0.5 {
++        held.push(0x26);
++    }
++    if pad.left_y < -0.5 {
++        held.push(0x28);
++    }
++    held.sort_unstable();
++    held.dedup();
++    let pressed: Vec<u8> = held.iter().copied().filter(|vk| !s.held.contains(vk)).collect();
++    s.held = held.clone();
++    let shift = held.iter().any(|vk| matches!(vk, 0x10 | 0xA0 | 0xA1));
++
++    if pressed.contains(&F4) && alive {
++        push(INPUT_TOGGLE << 16);
++        s.binding = None;
++    }
++    keys.retain(|k| k.virtual_key != F4);
++
++    if open {
++        for &vk in pressed.iter().filter(|&&vk| vk != F4) {
++            menu_key(&mut s, vk, shift, now);
++        }
++        // Up, Down, Page Up and Page Down repeat while held.
++        match s.repeat {
++            Some((vk, at)) if held.contains(&vk) => {
++                if now >= at {
++                    push(INPUT_KEY << 16 | u32::from(vk));
++                    s.repeat = Some((vk, now + REPEAT_NEXT));
++                }
++            }
++            _ => s.repeat = None,
++        }
++        s.was_taking = true;
++        // The mouse and the wheel leave the title as for the F10 menu (`mnk`).
++        TAKING.store(true, Ordering::Relaxed);
++        super::mnk::MENU_OPEN.store(true, Ordering::Relaxed);
++        pad = PadState::default();
++        keys.clear();
++    } else {
++        TAKING.store(false, Ordering::Relaxed);
++        if s.was_taking {
++            // Closed: what is still held (the Escape or Enter that closed it) stays ours.
++            s.was_taking = false;
++            s.swallow = held.clone();
++            s.pad_swallow = pad_buttons;
++            s.repeat = None;
++            s.binding = None;
++        }
++        // The rows' keys.
++        let fired: Vec<(u8, String)> = s.keys.iter().filter(|(k, _)| alive && pressed.contains(k)).cloned().collect();
++        for (vk, path) in fired {
++            tracing::info!("evail: {} runs {}", key_name(vk), path.replace(SEP, " > "));
++            s.pending.push_back(path);
++        }
++        let bound: Vec<u8> = s.keys.iter().map(|(k, _)| *k).collect();
++        s.swallow.retain(|vk| held.contains(vk));
++        s.pad_swallow &= pad_buttons;
++        let swallow = s.swallow.clone();
++        keys.retain(|k| !bound.contains(&k.virtual_key) && !swallow.contains(&k.virtual_key));
++        pad.buttons &= !s.pad_swallow;
++    }
++    while let Some(path) = s.pending.front() {
++        if !send_path(path) {
++            break;
++        }
++        s.pending.pop_front();
++    }
++    let extra = s.pending.len().saturating_sub(8);
++    s.pending.drain(..extra);
++
++    // The picture.
++    if s.note.as_ref().is_some_and(|(_, until)| now >= *until) {
++        s.note = None;
++    }
++    let menu = open.then(|| list_menu(&s));
++    if menu != s.shown {
++        match &menu {
++            Some(m) => larp_gpu::overlay::show_list(m.clone()),
++            None => larp_gpu::overlay::hide_list(),
++        }
++        s.shown = menu;
++    }
++    speedometer(&mut s, now);
++    (pad, keys)
++}
++
++/// Evail's speedometer: the trainer's reading while it writes one, drawn in the lower right
++/// corner when what it shows changes; hidden while the game's own vehicle menu is held open (its
++/// card sits in the same corner).
++fn speedometer(s: &mut State, now: Instant) {
++    let beat = word(SPEED_BEAT).load(Ordering::Acquire);
++    if beat != s.speed_beat {
++        s.speed_beat = beat;
++        s.speed_at = Some(now);
++        s.speed_read = (word(SPEED_SHOW).load(Ordering::Acquire) == 1).then(read_gauge);
++        if let Some(g) = s.speed_read.as_mut()
++            && g.flags & larp_gpu::overlay::gauge::KEY_HINTS != 0
++        {
++            let kind = g.kind;
++            if s.speed_keys.as_ref().is_none_or(|(k, _)| *k != kind) {
++                s.speed_keys = Some((kind, game_keys(kind)));
++            }
++            let own = s.speed_keys.as_ref().map(|(_, keys)| keys.as_slice()).unwrap_or_default();
++            g.keys = key_hints(kind, own, &s.keys, word(SPEED_FUNCS).load(Ordering::Relaxed));
++        }
++    }
++    // The game's vehicle menu opens on a held d-pad left: Left here, the pad's too (PAD_KEYS).
++    let menu_key = s.held.contains(&0x25);
++    s.menu_held = if menu_key { s.menu_held.or(Some(now)) } else { None };
++    let in_menu = s.menu_held.is_some_and(|t| now.duration_since(t) >= VEHICLE_MENU_HOLD);
++    let fresh = s.speed_at.is_some_and(|t| now.duration_since(t) < SPEED_STALE);
++    let shown = if fresh && !in_menu { s.speed_read.clone() } else { None };
++    if shown != s.speed_shown {
++        match &shown {
++            Some(g) => larp_gpu::overlay::show_gauge(g.clone()),
++            None => {
++                larp_gpu::overlay::hide_speed();
++                if !in_menu {
++                    s.speed_keys = None;
++                }
++            }
++        }
++        s.speed_shown = shown;
++    }
++}
++
++/// The game's own keys the key panel shows for a vehicle of `kind` (zrox `speedo::Kind`): the
++/// lights, and a plane's landing gear, as bindings.ini has them (the first key of each).
++fn game_keys(kind: u32) -> Vec<larp_gpu::overlay::gauge::Hint> {
++    let first = |control: &str| {
++        let bound = super::mnk::format_binding(control);
++        let first = bound.split(',').next().unwrap_or("").trim().to_owned();
++        (!first.is_empty() && !first.starts_with('(')).then_some(first)
++    };
++    let hint = |control: &str, icon: &str| {
++        first(control).map(|key| larp_gpu::overlay::gauge::Hint { keys: vec![key], icon: icon.to_owned(), on: None, label: control.to_owned() })
++    };
++    match kind {
++        12 | 14 | 15 => Vec::new(),
++        16 => hint("AircraftGear", "gear").into_iter().collect(),
++        _ => hint("Headlights", "lights").into_iter().collect(),
++    }
++}
++
++/// The vehicle functions the panel shows when Evail's row for them has a key (evail-taster.ini),
++/// with the bit the trainer's `functions.rs` sets while it is on.
++const FUNCTION_ROWS: [(&str, &str, u32); 7] = [
++    ("High beams", "highbeam", 1),
++    ("Hazard lights", "hazard", 2),
++    ("Windows", "windows", 4),
++    ("Trunk", "trunk", 8),
++    ("Hood", "hood", 16),
++    ("Lock doors", "lock", 32),
++    ("Engine", "engine", 64),
++];
++
++/// The key panel for a vehicle of `kind`: the game's own keys (`own`), then each of Evail's
++/// vehicle functions that has a key and fits the vehicle, lit while `functions` says it is on.
++fn key_hints(kind: u32, own: &[larp_gpu::overlay::gauge::Hint], keys: &[(u8, String)], functions: u32) -> Vec<larp_gpu::overlay::gauge::Hint> {
++    let fits = |icon: &str| match kind {
++        11 => matches!(icon, "highbeam" | "hazard" | "engine"),
++        13 | 15 | 16 => icon == "engine",
++        12 | 14 => false,
++        _ => true,
++    };
++    let mut out = own.to_vec();
++    for (row, icon, bit) in FUNCTION_ROWS {
++        if !fits(icon) {
++            continue;
++        }
++        // Evail's Vehicle page, or the speedometer's only page.
++        let path = format!("Vehicle{SEP}{row}");
++        if let Some((vk, _)) = keys.iter().find(|(_, p)| *p == path || p == row) {
++            out.push(larp_gpu::overlay::gauge::Hint {
++                keys: vec![key_name(*vk)],
++                icon: icon.to_owned(),
++                on: Some(functions & bit != 0),
++                label: row.to_owned(),
++            });
++        }
++    }
++    out
++}
++
++/// The trainer's reading off the page, rounded to what the gauge shows. A trainer before the
++/// second version writes no kind (0): its gauge is a car's, without a gear.
++fn read_gauge() -> larp_gpu::overlay::gauge::Gauge {
++    let r = |offset: usize| word(offset).load(Ordering::Relaxed);
++    let cms = word(SPEED_CMS).load(Ordering::Acquire);
++    let kind = r(SPEED_KIND);
++    let len = (r(SPEED_NAME_LEN) as usize).min(SPEED_NAME_MAX);
++    let mut name = Vec::with_capacity(SPEED_NAME_MAX);
++    for i in 0..SPEED_NAME_MAX / 4 {
++        name.extend_from_slice(&r(SPEED_NAME + 4 * i).to_le_bytes());
++    }
++    name.truncate(if kind == 0 { 0 } else { len });
++    let height = r(SPEED_HEIGHT) as i32;
++    let gear = r(SPEED_GEAR) as i32;
++    let (rpm, redline) = (r(SPEED_RPM), r(SPEED_REDLINE));
++    larp_gpu::overlay::gauge::Gauge {
++        kind,
++        kmh: (cms as f32 * 0.036).round() as u32,
++        top_kmh: (r(SPEED_TOP) as f32 * 0.036).round() as u32,
++        height_m: (kind != 0 && height != i32::MIN).then(|| (height as f32 / 100.0).round() as i32),
++        altitude_m: ((r(SPEED_ALT) as i32) as f32 / 100.0).round() as i32,
++        climb_dm: ((r(SPEED_CLIMB) as i32) as f32 / 10.0).round() as i32,
++        heading: ((r(SPEED_HEADING) as f32 / 100.0).round() as u32 % 360) as u16,
++        gear: (kind != 0 && gear != i32::MIN).then_some(gear),
++        rpm: (kind != 0 && rpm != u32::MAX && redline != 0).then_some(rpm),
++        redline,
++        flags: if kind == 0 { larp_gpu::overlay::gauge::ENGINE_ON } else { r(SPEED_FLAGS) },
++        name: String::from_utf8_lossy(&name).into_owned(),
++        keys: Vec::new(),
++    }
++}
++
++/// Once, at the first poll with the trainer running (2026-12-15, for other people's setups): a
++/// play folder without a key file gets the vehicle rows on the digits 1-7 that bindings.ini
++/// leaves free; one with keys is told which of them the game also has (in the menu, when it
++/// first opens).
++fn first_look(s: &mut State) {
++    let Some(file) = KEYS_FILE.get() else { return };
++    if !file.exists() {
++        let mut keys = Vec::new();
++        for (i, (row, _, _)) in FUNCTION_ROWS.iter().enumerate() {
++            let vk = b'1' + i as u8;
++            if super::mnk::game_controls(vk).is_empty() {
++                // Evail's vehicle rows are on its Vehicle page; the speedometer's on its only page.
++                keys.push((vk, if speedometer_menu() { (*row).to_owned() } else { format!("Vehicle{SEP}{row}") }));
++            }
++        }
++        s.keys = keys;
++        if save_keys(&s.keys) {
++            tracing::info!("evail: {} made, {} vehicle row(s) on keys the game leaves free", file.display(), s.keys.len());
++            let names: Vec<String> = s.keys.iter().map(|(vk, _)| key_name(*vk)).collect();
++            if !names.is_empty() {
++                s.start_note = Some(if speedometer_menu() {
++                    format!("The vehicle functions got keys {}. Tab on a row changes its key.", names.join(" "))
++                } else {
++                    format!("Vehicle rows got keys {} - Tab on a row changes its key", names.join(" "))
++                });
++            }
++        }
++        return;
++    }
++    let clashes: Vec<String> = s
++        .keys
++        .iter()
++        .filter_map(|(vk, path)| {
++            let game = super::mnk::game_controls(*vk);
++            (!game.is_empty()).then(|| {
++                tracing::warn!("evail: {} runs {} and is also the game's {}", key_name(*vk), path.replace(SEP, " > "), game.join(", "));
++                format!("{} ({})", key_name(*vk), game.join(", "))
++            })
++        })
++        .collect();
++    if !clashes.is_empty() {
++        s.start_note = Some(format!("The game also uses {} - Tab on the row to change", clashes.join(", ")));
++    }
++}
++
++/// A key pressed with the menu open.
++fn menu_key(s: &mut State, vk: u8, shift: bool, now: Instant) {
++    if let Some((path, label)) = s.binding.clone() {
++        // Asking for a key: this one, or Escape to give up, or Backspace / Delete to take the
++        // row's key away.
++        match vk {
++            0x10 | 0x11 | 0x12 | 0xA0..=0xA5 => return,
++            ESC => {
++                s.binding = None;
++                s.confirm = None;
++                s.note = Some(("No key set".into(), now + NOTE_FOR));
++            }
++            BACKSPACE | DELETE => {
++                s.binding = None;
++                s.confirm = None;
++                let before = s.keys.len();
++                s.keys.retain(|(_, p)| *p != path);
++                let saved = before == s.keys.len() || save_keys(&s.keys);
++                let text = if !saved {
++                    "Could not save the keys".into()
++                } else if before == s.keys.len() {
++                    format!("\"{label}\" had no key")
++                } else {
++                    format!("The key for \"{label}\" is removed")
++                };
++                s.note = Some((text, now + NOTE_FOR));
++            }
++            _ if RESERVED.contains(&vk) => {
++                s.note = Some((format!("The menu uses {} - pick another key", key_name(vk)), now + Duration::from_secs(60)));
++            }
++            _ => {
++                let name = key_name(vk);
++                let game = super::mnk::game_controls(vk);
++                if !game.is_empty() && s.confirm != Some(vk) {
++                    // Asks first (2026-12-15): with the row on it, the game no longer gets it.
++                    // The note says what the game does with it, the hint line below how to take it.
++                    s.confirm = Some(vk);
++                    s.note = Some((format!("{name} is the game's {}", game.join(", ")), now + Duration::from_secs(60)));
++                    return;
++                }
++                s.binding = None;
++                s.confirm = None;
++                let old = s.keys.iter().find(|(k, _)| *k == vk).map(|(_, p)| p.clone());
++                s.keys.retain(|(k, p)| *k != vk && *p != path);
++                s.keys.push((vk, path.clone()));
++                let saved = save_keys(&s.keys);
++                let text = if !saved {
++                    "Could not save the keys".to_owned()
++                } else if old.as_ref().is_some_and(|p| *p != path) {
++                    format!("{name} now runs \"{label}\" (instead of what it did before)")
++                } else if !game.is_empty() {
++                    format!("{name} now runs \"{label}\" - the game no longer gets {name}")
++                } else {
++                    format!("{name} now runs \"{label}\"")
++                };
++                tracing::info!("evail: {name} bound to {}", path.replace(SEP, " > "));
++                s.note = Some((text, now + NOTE_FOR + NOTE_FOR));
++            }
++        }
++        return;
++    }
++    if vk == TAB {
++        let row = s.view.highlighted.and_then(|h| s.view.rows.get(h).map(|r| (h, r.clone())));
++        match row {
++            Some((h, (kind, label, _))) if kind != ListKind::Submenu => {
++                if let Some(path) = s.view.path(h) {
++                    s.binding = Some((path, label));
++                    s.confirm = None;
++                    s.note = None;
++                }
++            }
++            Some(_) => s.note = Some(("A key goes on a row, not on a submenu".into(), now + NOTE_FOR)),
++            None => {}
++        }
++        return;
++    }
++    s.note = None;
++    push(INPUT_KEY << 16 | u32::from(shift) << 8 | u32::from(vk));
++    if REPEATS.contains(&vk) {
++        s.repeat = Some((vk, now + REPEAT_FIRST));
++    }
++}
++
++/// Whether the trainer is Evail Speedometer, whose menu is drawn small above the gauge.
++fn speedometer_menu() -> bool {
++    word(MENU_LOOK).load(Ordering::Acquire) == 1
++}
++
++/// The keys at the bottom of the speedometer's menu, as keycaps and what each does.
++fn menu_keys(s: &State) -> Vec<(String, String)> {
++    let pair = |k: &str, what: &str| (k.to_owned(), what.to_owned());
++    match (&s.binding, s.confirm) {
++        (Some(_), Some(vk)) => vec![pair(&key_name(vk), "use it anyway"), pair("Esc", "cancel")],
++        (Some(_), None) => vec![pair("Esc", "cancel"), pair("Bksp", "remove key")],
++        (None, _) => vec![pair("Enter", "select"), pair("Tab", "set key"), pair("F4", "close")],
++    }
++}
++
++/// What the side shows for the menu as it stands.
++fn list_menu(s: &State) -> ListMenu {
++    let v = &s.view;
++    let first = v.highlighted.map_or(0, |h| v.position.saturating_sub(1 + h));
++    let rows = v
++        .rows
++        .iter()
++        .enumerate()
++        .map(|(i, (kind, label, detail))| {
++            let path = v.path(i).unwrap_or_default();
++            let key = if *kind == ListKind::Submenu {
++                String::new()
++            } else {
++                s.keys.iter().find(|(_, p)| *p == path).map(|(vk, _)| key_name(*vk)).unwrap_or_default()
++            };
++            let icon = FUNCTION_ROWS.iter().find(|(row, _, _)| row == label).map(|(_, icon, _)| (*icon).to_owned()).unwrap_or_default();
++            ListRow { label: label.clone(), detail: detail.clone(), kind: *kind, key, icon }
++        })
++        .collect();
++    let gauge_look = speedometer_menu();
++    let (note, hint) = match &s.binding {
++        // While asking for a key, a note (a key that is taken, or one the game has) shows instead
++        // of the ask.
++        Some((_, label)) => (
++            s.note.as_ref().map(|(t, _)| t.clone()).unwrap_or_else(|| format!("Press the key for \"{label}\"")),
++            match s.confirm {
++                Some(vk) => format!("{} again: use it anyway · Another key · Esc cancel", key_name(vk)),
++                None => "Press a key · Esc cancel · Backspace remove the key".to_owned(),
++            },
++        ),
++        None => (
++            s.note.as_ref().map(|(t, _)| t.clone()).unwrap_or_default(),
++            "Enter select · Esc back · Tab set key · F4 close".to_owned(),
++        ),
++    };
++    ListMenu {
++        brand: "EVAIL".into(),
++        title: v.title.clone(),
++        counter: if v.count > 0 { format!("{}/{}", v.position, v.count) } else { String::new() },
++        search: v.search.clone(),
++        rows,
++        highlighted: v.highlighted,
++        first,
++        total: v.count,
++        description: v.description.clone(),
++        note,
++        hint,
++        look: if gauge_look { larp_gpu::overlay::MenuLook::Gauge } else { larp_gpu::overlay::MenuLook::Side },
++        keys: if gauge_look { menu_keys(s) } else { Vec::new() },
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_view_reads_whole() {
++        let text = "O\t1\nT\tPlayer\nC\t3\t15\nH\t2\nD\tPuts cash in\nQ\tMain\u{1f}Player\nR\ta\tHeal\t\nR\tt1\tInvincible\t\nR\ts\tOutfits\tx\n";
++        let v = parse_view(text);
++        assert!(v.open);
++        assert_eq!((v.position, v.count, v.highlighted), (3, 15, Some(2)));
++        assert_eq!(v.rows.len(), 3);
++        assert_eq!(v.rows[1].0, ListKind::Toggle(true));
++        assert_eq!(v.path(0).unwrap(), "Main\u{1f}Player\u{1f}Heal");
++        assert!(!parse_view("O\t0\n").open);
++        assert_eq!(parse_view("H\t-1\n").highlighted, None);
++    }
++
++    #[test]
++    fn keys_name_and_parse_both_ways() {
++        for vk in [b'G', b'7', 0x70, 0x7B, 0x60, 0x69, 0x2D, 0x24, 0x20] {
++            assert_eq!(parse_key(&key_name(vk)), Some(vk), "{vk:#x}");
++        }
++        assert_eq!(parse_key("0xC0"), Some(0xC0));
++        assert_eq!(parse_key("f4"), Some(F4));
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/mnk.rs b/crates/larp-hle/src/modules/gameinput/mnk.rs
+index 8fb7f5c..b6def2f 100644
+--- a/crates/larp-hle/src/modules/gameinput/mnk.rs
++++ b/crates/larp-hle/src/modules/gameinput/mnk.rs
+@@ -1488,6 +1488,22 @@ pub fn enabled() -> bool {
+     store().is_some()
+ }
+ 
++/// The controls bindings.ini gives `vk` to (their F10 -> Controls names, without the pad button
++/// in brackets), empty while mouse and keyboard is off. Evail asks before one of its rows takes
++/// such a key, and says at the start which of its keys the game also has (2026-12-15; before,
++/// `game_key` only told after the key was taken, and only for buttons, sticks and sprint).
++pub(super) fn game_controls(vk: u8) -> Vec<&'static str> {
++    if load_bindings().is_none() {
++        return Vec::new();
++    }
++    let name = vk_name(vk);
++    CONTROLS
++        .iter()
++        .filter(|m| format_binding(m.key).split(',').any(|k| k.trim().eq_ignore_ascii_case(&name)))
++        .map(|m| m.label.split(" (").next().unwrap_or(m.label))
++        .collect()
++}
++
+ pub fn prompt_mode() -> PromptMode {
+     if let Some(b) = load_bindings() {
+         return b.prompts;
+diff --git a/crates/larp-hle/src/mouselook.rs b/crates/larp-hle/src/mouselook.rs
+index a7e085f..2f5dd36 100644
+--- a/crates/larp-hle/src/mouselook.rs
++++ b/crates/larp-hle/src/mouselook.rs
+@@ -51,6 +51,8 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
+ 
+ /// Radians per mouse count at a zoom scale of 1 (Darner's default).
+ const DEFAULT_SENS: f32 = 0.0015;
++/// The look was slowed for a zoomed view once (logged once; added 2026-12-12).
++static AIM_ZOOM_SEEN: AtomicBool = AtomicBool::new(false);
+ /// Discard an inactive burst of mouse motion after 100 ms. This is an
+ /// input freshness limit, not a minimum camera frame rate.
+ const STALE_US: u64 = 100_000;
+@@ -310,6 +312,14 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
+     };
+     let (sx, sy) = (zoom(0x30), zoom(0x34));
++    // On foot with the view zoomed in (aiming, a scope), slower by as much, so the picture
++    // moves as fast as without the zoom: the title's look scale reads 1 there (added
++    // 2026-12-12, as in our larp build of 2026-12-09).
++    let aim = crate::aimzoom::zoom_look_scale();
++    let (sx, sy) = (sx.min(aim), sy.min(aim));
++    if aim < 1.0 && !AIM_ZOOM_SEEN.swap(true, Ordering::Relaxed) {
++        tracing::info!(scale = aim, "mouse aiming: the view is zoomed in, the look slowed to match");
++    }
+     let inv_y = INVERT_Y.load(Ordering::Relaxed);
+     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
+     let (dx, dy) = take_delta(block as usize, now_ms, scale);
+diff --git a/crates/larp-hle/src/vehicle.rs b/crates/larp-hle/src/vehicle.rs
+index c659e85..a276be8 100644
+--- a/crates/larp-hle/src/vehicle.rs
++++ b/crates/larp-hle/src/vehicle.rs
+@@ -393,6 +393,12 @@ pub(crate) fn in_world() -> bool {
+     base != 0 && in_play(base)
+ }
+ 
++/// Whether the title is in play (no menu, pause or map) with a local player; `false` while
++/// unhooked (added 2026-12-12 for `aimzoom`; since v0.7.0 the same as `in_world`).
++pub fn playing() -> bool {
++    in_world()
++}
++
+ /// Where the local player sits (`None` on foot, out of play, or unhooked).
+ pub fn seat() -> Seat {
+     static LAST: AtomicU8 = AtomicU8::new(0);
+diff --git a/crates/larp-loader/src/prepare.rs b/crates/larp-loader/src/prepare.rs
+index 6fd452f..3459c3d 100644
+--- a/crates/larp-loader/src/prepare.rs
++++ b/crates/larp-loader/src/prepare.rs
+@@ -57,7 +57,14 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
+     )?;
+     write_u32(&mut bytes, opt + layout::OPT_ADDRESS_OF_ENTRY_POINT, 0)?;
+     write_u32(&mut bytes, opt + layout::OPT_CHECKSUM, 0)?;
+-    let dll_characteristics = info.dll_characteristics & !dll_flags::FORCE_INTEGRITY;
++    let mut dll_characteristics = info.dll_characteristics & !dll_flags::FORCE_INTEGRITY;
++    // Added 2026-12-12 (vodka with Evail): the copy asks for its preferred base
++    // (0x140000000) instead of an ASLR slot, which had put it at the very top of the address
++    // space with no room after it for Evail's trainer. Windows still relocates it if that base
++    // is taken. `LARP_IMAGE_ASLR=1` keeps the ASLR slot.
++    if !std::env::var_os("LARP_IMAGE_ASLR").is_some_and(|v| v == "1") {
++        dll_characteristics &= !(dll_flags::DYNAMIC_BASE | dll_flags::HIGH_ENTROPY_VA);
++    }
+     write_u16(
+         &mut bytes,
+         opt + layout::OPT_DLL_CHARACTERISTICS,

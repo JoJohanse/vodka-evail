@@ -1,0 +1,80 @@
+# Evail Speedometer
+
+![Evail Speedometer](images/portwatch-banner.jpg)
+
+**Evail Speedometer** gives vehicles in GTA VI on PC a speedometer for each kind of vehicle, a
+key panel for their functions and a small settings menu of its own (F4). It is built into
+[vodka](https://github.com/skuza-oss/vodka) v0.7.5.
+
+It is not a mod menu: no spawning and no cheats, only the speedometer and the vehicle's own functions.
+
+![Speedometer and key panel](images/gauge.jpg)
+
+![Every kind of vehicle](images/gallery-4-vehicles.jpg)
+
+![The speedometer's menu](images/speedometer-menu.jpg)
+
+## What it does
+
+- **Speedometer** in the lower right while you're in a vehicle: a dial for each kind of vehicle
+  (car, motorcycle, bicycle, boat, plane, helicopter ...), with gear and RPM in cars.
+- **km/h or mph**.
+- **Key panel** above the speedometer: an icon and a keycap for each vehicle function that has a
+  key (high beams, hazard lights, windows, trunk, hood, lock, engine), lit while it is on, plus the
+  game's own headlight key.
+- **A small menu (F4)** in the speedometer's own look, just above it:
+  - Speedometer on or off
+  - Key panel on or off
+  - Units: km/h or mph
+  - The seven vehicle functions: Enter switches one, **Tab** gives it your own key
+- **Your own keys**: go to a function's row, press **Tab**, then the key. The keys are kept in
+  `evail-keys.ini`, next to vodka's `bindings.ini`.
+  - On the first start, the functions get the keys **1 to 7**, but only the ones your
+    `bindings.ini` leaves free.
+  - If a key is already used in your `bindings.ini`, the menu says what it does in the game and
+    asks you to press it again before taking it.
+- **Aim speed follows the zoom** (in the vodka patch): the mouse slows down in scopes and focus.
+
+## Before you start
+
+- This works only in **vodka v0.7.5 built from this repository**. The patch in `vodka/` changes vodka's own code to load the speedometer and draw it, so it does not work in other ports or other vodka versions as it is.
+- **Single player only.**
+- You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository. `evail.bin` is made on your PC from your own `game_scarlett_master.exe` and holds a few bytes of it, so don't share it.
+
+## Build and install
+
+1. Install vodka v0.7.5 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
+2. Install [Git](https://git-scm.com), [Rust](https://rustup.rs) and the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (the C++ workload).
+3. In PowerShell, in this folder:
+   ```powershell
+   .\build.ps1 -Game "D:\path\to\game_scarlett_master.exe"
+   ```
+   It clones vodka v0.7.5, applies the patch, builds `vodka.exe`, builds the speedometer and makes `evail.bin`. It takes 10 to 30 minutes and about 15 GB of free space.
+4. Copy `out\vodka.exe` and `out\evail.bin` next to the `vodka.exe` of your vodka install. Keep a copy of the original `vodka.exe`.
+5. Start vodka as usual and get in a vehicle. **F4** opens the menu.
+
+To remove it, put the original `vodka.exe` back and delete `evail.bin`. To start once without it, set `LARP_EVAIL=0`.
+
+## Keys in the menu
+
+| Key | Does |
+|---|---|
+| F4 | Open and close the menu |
+| Up, Down | Move |
+| Enter | Switch the row |
+| Esc | Close |
+| Tab, then a key | Give the highlighted function a key |
+| Tab, then Backspace | Take the function's key away |
+
+## Credits
+
+- **Z-ROX 0.2.7** (GPL-3.0-or-later): the mod runtime the speedometer runs on (`evail/`).
+- **vodka** by skuza (GPL-3.0), a fork of **larp**: the port this builds on.
+- **[CptnTrainer](https://github.com/CptnMathh/CptnTrainer)** by CptnMathh (GPL-3.0-or-later): the vehicle list and the way the game's commands are called.
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak, which Z-ROX was built with.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+Not affiliated with, endorsed by or sponsored by Rockstar Games or Take-Two Interactive. Grand Theft Auto and GTA are their trademarks.

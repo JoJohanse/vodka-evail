@@ -1,0 +1,8 @@
+# Evail Speedometer's settings, built into it. vodka opens the menu with F4 and runs the keys you
+# give the rows in the menu (Tab on a row); the speedometer has no hotkeys of its own.
+
+[zrox]
+log_file = true
+
+[keys]
+menu = "none"

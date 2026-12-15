@@ -1,0 +1,19 @@
+[package]
+name = "evail-pack"
+description = 'Evail: links the trainer for larp, which loads it into the game itself (bin\evail.bin).'
+version = "0.2.7"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own workspace, built without zrox-patch's zip reading (updates from the web; not used here),
+# so it builds from the crates already on this PC.
+[workspace]
+
+[[bin]]
+name = "evail-pack"
+path = "src/main.rs"
+
+[dependencies]
+zrox-patch = { path = "../zrox-patch", default-features = false }
+zrox-layout = { path = "../zrox-layout" }
