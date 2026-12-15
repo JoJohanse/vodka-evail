@@ -72,6 +72,12 @@ $vodka = Join-Path $work "vodka-$VodkaTag"
 if (-not (Test-Path (Join-Path $vodka '.git'))) {
     Run 'git clone' { git -c core.autocrlf=false -c advice.detachedHead=false clone --depth 1 --branch $VodkaTag https://github.com/skuza-oss/vodka $vodka }
 }
+# A clone made with core.autocrlf=true (Git for Windows' default) checks the patch out with CRLF line
+# ends, which git apply cannot match against vodka's LF files: apply an LF copy of it.
+$lfPatch = Join-Path $work "vodka-$VodkaTag-evail.lf.patch"
+$latin1 = [Text.Encoding]::GetEncoding(28591)
+[IO.File]::WriteAllText($lfPatch, [IO.File]::ReadAllText($patch, $latin1).Replace("`r`n", "`n"), $latin1)
+$patch = $lfPatch
 # Already applied (a second run)? The check fails, with a message, when it is not.
 $ErrorActionPreference = 'Continue'
 git -C $vodka apply --reverse --check $patch 2>&1 | Out-Null
