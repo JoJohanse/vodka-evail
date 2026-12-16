@@ -1144,6 +1144,8 @@ mod pad_share {
     /// The menu's look goes first, so a host that saw the heartbeat move knows it.
     pub fn set_open(page: usize, open: bool) {
         word(page, LAYOUT).store(super::LAYOUT.load(Ordering::Relaxed), Ordering::Release);
+        let (hour, minute) = zrox_rt::engine::clock();
+        word(page, CLOCK).store(if hour < 24 && minute < 60 { hour * 60 + minute + 1 } else { 0 }, Ordering::Release);
         word(page, MENU_LOOK).store(super::MENU_LOOK.load(Ordering::Relaxed), Ordering::Release);
         word(page, MENU_OPEN).store(open as u32, Ordering::Release);
         word(page, HEARTBEAT).fetch_add(1, Ordering::AcqRel);
@@ -1247,6 +1249,9 @@ mod pad_share {
     const MENU_LOOK: usize = 1724;
     // 2026-12-15 (Evail Speedometer's Position and Size rows): crate::speedo::layout.
     const LAYOUT: usize = 1728;
+    // 2026-12-16 (the gauge in the map's day and night colours): the game's clock, the minutes
+    // since midnight and one (0 = an older Evail that does not say).
+    const CLOCK: usize = 1732;
 
     /// Publishes the speedometer's state for the host.
     pub fn write_speed(page: usize, show: bool, cms: u32) {

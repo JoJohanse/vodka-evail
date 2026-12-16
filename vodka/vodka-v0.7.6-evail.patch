@@ -25,15 +25,119 @@ index dfafdd8..f2b07aa 100644
      crate::heap_events::heap_events(&hash, image.base());
      let late = LateDlls {
          host: resolver.host.clone(),
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 66d3209..eae1526 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1310,6 +1310,9 @@ impl Presenting {
+         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
+         // The layer's panel over the picture, if one shows: its buffer.
+         let mut panel = None;
++        // Evail's speedometer, under the planes (`crate::overlay::clear`).
++        let gauge_under = !pictures.over.is_empty() && crate::overlay::gauge_shown();
++        let mut gauge = None;
+         let ran = self.run(host, |list| {
+             let mut state = D3D12_RESOURCE_STATE_PRESENT;
+             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+@@ -1328,24 +1331,35 @@ impl Presenting {
+                     list.CopyResource(&back, source);
+                 }
+                 if !whole || !pictures.over.is_empty() {
+-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                     if !whole {
++                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                     }
++                    if gauge_under {
++                        if crate::overlay::look_due() {
++                            let (plane, viewed) = &pictures.over[0];
++                            list.ResourceBarrier(&[transition(plane, OVER_REST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++                            crate::overlay::look(host, list, plane, *viewed, size);
++                            list.ResourceBarrier(&[transition(plane, D3D12_RESOURCE_STATE_COPY_SOURCE, OVER_REST)]);
++                        }
++                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
++                        gauge = crate::overlay::record_gauge(host, list, &back, format, size[0], size[1]);
++                    }
++                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                     for (plane, viewed) in &pictures.over {
+                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                     }
+                 }
+                 if crate::overlay::shown() {
+                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
++                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1], !gauge_under);
+                 }
+                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+             }
+         });
+-        if let Some(panel) = panel {
++        if panel.is_some() || gauge.is_some() {
+             // Until that list has run (or at once, if it did not).
+-            self.retire(Box::new(panel));
++            self.retire(Box::new((panel, gauge)));
+         }
+         if ran {
+             self.present();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index e13ecb6..460edc5 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -16483,6 +16483,16 @@ impl Host {
+             } else {
+                 None
+             };
++            // Evail's speedometer goes under the title's interface, and looks there for what the
++            // title shows where it stands (`crate::overlay::clear`, 2026-12-16).
++            let gauge_under = !over.is_empty() && crate::overlay::gauge_shown();
++            if gauge_under && crate::overlay::look_due() {
++                let (plane, viewed, ..) = over[0];
++                let (there, from) = crate::barriers::bracket(plane, crate::barriers::ACCESS_COPY_SOURCE);
++                crate::barriers::record_textures(list, &there);
++                crate::overlay::look(self, list, &plane.texture, viewed, size);
++                crate::barriers::record_textures(list, &from);
++            }
+             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
+             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+             for plane in &over {
+@@ -16500,6 +16510,7 @@ impl Host {
+                     copy.hold(Box::new(inputs));
+                 }
+             }
++            let gauge = if gauge_under { crate::overlay::record_gauge(self, list, &back, format, width, height) } else { None };
+             if drawn {
+                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                 for plane in &over {
+@@ -16523,7 +16534,7 @@ impl Host {
+                 if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                 }
+-                crate::overlay::record(self, list, &back, format, width, height)
++                crate::overlay::record(self, list, &back, format, width, height, !gauge_under)
+             } else {
+                 None
+             };
+@@ -16555,6 +16566,9 @@ impl Host {
+                 // Until the list that copies from it has run.
+                 retire(panel);
+             }
++            if let Some(gauge) = gauge {
++                retire(gauge);
++            }
+             if let Some((buffer, footprint)) = capture {
+                 crate::capture::save_read_back(frame, &buffer, &footprint);
+             }
 diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
-index 9e8df02..3a2a38c 100644
+index 4039115..2d95bb8 100644
 --- a/crates/larp-gpu/src/overlay.rs
 +++ b/crates/larp-gpu/src/overlay.rs
-@@ -15,9 +15,14 @@
- //! on the recording threads. The performance panel is rasterized and
+@@ -17,9 +17,16 @@
  //! uploaded by its own worker, so a present only records the copy.
  
+ pub mod advisor;
 +mod canvas;
++mod blend;
++mod clear;
  mod font;
 +pub mod gauge;
 +pub mod list;
@@ -44,29 +148,29 @@ index 9e8df02..3a2a38c 100644
  use std::sync::{Mutex, OnceLock};
  use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
  
-@@ -99,9 +104,15 @@ enum Place {
-     Middle = 0,
-     Corner = 1,
-     Top = 2,
+@@ -106,9 +113,15 @@ enum Place {
+     /// In the middle of the top too, below the panel at [`Place::Top`]
+     /// while that one shows (the startup progress bar is never covered).
+     Alert = 3,
 +    /// The left side, halfway down: the Evail menu ([`show_list`], added 2026-12-12 for vodka),
 +    /// drawn in Darner's look by `list.rs`.
-+    Side = 3,
++    Side = 4,
 +    /// The lower right corner: Evail's speedometer ([`show_speed`], added 2026-12-14), drawn by
 +    /// `list.rs` in the menu's look.
-+    Speed = 4,
++    Speed = 5,
  }
  
--const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
-+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Side, Place::Speed];
+-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Alert];
++const PLACES: [Place; 6] = [Place::Middle, Place::Corner, Place::Top, Place::Alert, Place::Side, Place::Speed];
  
  /// A place's panel: whether it shows, and the panel with its number (one
  /// more at each show, over all places).
-@@ -110,7 +121,21 @@ struct Slot {
+@@ -117,7 +130,21 @@ struct Slot {
      panel: Mutex<Option<(u64, Panel)>>,
  }
  
--static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
-+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
+-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
++static SLOTS: [Slot; 6] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 6];
 +/// The Evail menu shown at the side, with its number (from the same count as the panels').
 +static LIST: Mutex<Option<(u64, ListMenu)>> = Mutex::new(None);
 +/// The speedometer shown in the lower right corner, with its number (the same count).
@@ -84,7 +188,7 @@ index 9e8df02..3a2a38c 100644
  /// Whether any panel shows: the one thing the present reads while none does.
  static SHOWN: AtomicBool = AtomicBool::new(false);
  /// Held while a place's flag and [`SHOWN`] change together, so that one
-@@ -185,6 +210,189 @@ pub(crate) fn hide_top() {
+@@ -192,6 +219,249 @@ pub(crate) fn hide_top() {
      take_away(Place::Top);
  }
  
@@ -108,6 +212,66 @@ index 9e8df02..3a2a38c 100644
 +    *SPEED.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, g));
 +    wake_gauge_drawer();
 +    mark_shown(Place::Speed);
++}
++
++/// Whether the speedometer shows.
++pub(crate) fn gauge_shown() -> bool {
++    SLOTS[Place::Speed as usize].shown.load(Ordering::Acquire)
++}
++
++/// Whether the speedometer fades for the game's choices by itself now
++/// ([`clear`], 2026-12-16); if not (the title's interface is no plane of its own) it is to be
++/// hidden where one is known to come.
++pub fn gauge_steps_aside() -> bool {
++    clear::watching(std::time::Instant::now())
++}
++
++/// Where the speedometer stands on an output of `out`: x, y, width and height; `None` until it
++/// is drawn.
++fn gauge_rect([width, height]: [u32; 2]) -> Option<[u32; 4]> {
++    let drawn = SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner());
++    let (w, h) = drawn.as_ref().map(|(_, _, p)| (p.width, p.height))?;
++    let (x, y) = speed_at((width, height), (w, h), Layout::now());
++    Some([x, y, w, h])
++}
++
++/// Whether [`look`] is to be called in this present (the plane must be readable by copies there).
++pub(crate) fn look_due() -> bool {
++    clear::due(std::time::Instant::now())
++}
++
++/// Has the speedometer look what the title's interface `plane` (texels as `viewed`, readable by
++/// copies in `list`) shows where it stands on an output of `out`.
++pub(crate) fn look(
++    host: &crate::host::Host,
++    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
++    plane: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++    viewed: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
++    out: [u32; 2],
++) {
++    if let Some(rect) = gauge_rect(out) {
++        clear::ask(host, list, plane, viewed, out, rect, std::time::Instant::now());
++    }
++}
++
++/// The map's palette the speedometer has: by day (1) or by night (0), on its way between them, and
++/// when that was last asked.
++static DAY: Mutex<(bool, f32, Option<std::time::Instant>)> = Mutex::new((false, 0.0, None));
++
++/// Gives the speedometer the map's colours by day or by night.
++pub fn set_gauge_day(day: bool) {
++    DAY.lock().unwrap_or_else(|e| e.into_inner()).0 = day;
++}
++
++/// How much of the day's colours the speedometer has at `now`: it goes over to the others in half
++/// a second, at once if it did not show.
++fn day_now(now: std::time::Instant) -> f32 {
++    let mut d = DAY.lock().unwrap_or_else(|e| e.into_inner());
++    let to = f32::from(u8::from(d.0));
++    let passed = d.2.map_or(1.0, |at| now.saturating_duration_since(at).as_secs_f32());
++    d.1 = if passed >= 0.5 { to } else if to > d.1 { (d.1 + 2.0 * passed).min(to) } else { (d.1 - 2.0 * passed).max(to) };
++    d.2 = Some(now);
++    d.1
 +}
 +
 +/// Shows no speedometer from the next present on.
@@ -222,8 +386,8 @@ index 9e8df02..3a2a38c 100644
 +const GAUGE_W: f32 = 300.0;
 +const GAUGE_TALL: f32 = 350.0;
 +/// The gauge's distance from the edges, as the minimap's from the lower left (at 1440p).
-+const EDGE_X: f32 = 44.0;
-+const EDGE_Y: f32 = 40.0;
++const EDGE_X: f32 = 42.7;
++const EDGE_Y: f32 = 37.3;
 +/// Between the menu and the gauge when the menu goes beside it (at 1440p).
 +const MENU_GAP: f32 = 16.0;
 +
@@ -246,7 +410,7 @@ index 9e8df02..3a2a38c 100644
 +}
 +
 +/// Where the speedometer of `size` goes on an output `width` x `height`: by default the lower
-+/// right corner, as far from the edges as the minimap is from the lower left (44 and 40 pixels at
++/// right corner, as far from the edges as the minimap is from the lower left (43 and 37 pixels at
 +/// 1440p).
 +fn speed_at((width, height): (u32, u32), (w, h): (u32, u32), l: Layout) -> (u32, u32) {
 +    let x = column_x(width, w, height, l);
@@ -271,200 +435,17 @@ index 9e8df02..3a2a38c 100644
 +    (x.max(0.0).round() as u32, y.round() as u32)
 +}
 +
- /// Whether a panel is to be drawn.
- pub(crate) fn shown() -> bool {
-     SHOWN.load(Ordering::Acquire)
-@@ -796,14 +1004,205 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
- pub(crate) use copy::record;
+ /// Shows the advisor's `panel` under the top's from the next present on.
+ pub(crate) fn show_alert(panel: Panel) {
+     put(Place::Alert, panel);
+@@ -824,17 +1094,21 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
+     (*number != drawn).then(|| (*number, panel.clone()))
+ }
+ 
+-pub(crate) use copy::record;
++pub(crate) use copy::{record, record_gauge};
  use copy::{Output as CornerOutput, Prepared, prepare_corner};
  
-+/// A painted picture blended over the back buffer by each pixel's alpha:
-+/// one triangle whose pixel shader reads the picture from an upload
-+/// buffer (after Darner's see-through pass, host/overlay.rs).
-+mod blend {
-+    use std::sync::{Mutex, OnceLock};
-+
-+    use windows::Win32::Foundation::RECT;
-+    use windows::Win32::Graphics::Direct3D12::*;
-+    use windows::Win32::Graphics::Dxgi::Common::*;
-+    use windows::core::s;
-+
-+    use crate::host::{Host, transition};
-+
-+    const SOURCE: &str = r#"
-+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
-+ByteAddressBuffer picture : register(t0);
-+static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
-+static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
-+static const float3x3 BT709_TO_BT2020 = {
-+    0.6274039, 0.3292830, 0.0433131,
-+    0.0690973, 0.9195404, 0.0113623,
-+    0.0163914, 0.0880133, 0.8955953,
-+};
-+[RootSignature(RS)]
-+float4 corner(uint i : SV_VertexID) : SV_Position {
-+    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
-+}
-+[RootSignature(RS)]
-+float4 shade(float4 at : SV_Position) : SV_Target {
-+    // Kept inside the picture: helper lanes past its edge must not read
-+    // outside the buffer (a root view has no bounds check).
-+    uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
-+    uint word = picture.Load(p.y * pitch + p.x * 4);
-+    float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
-+    if (linear_light != 0) {
-+        float3 lo = c.rgb / 12.92;
-+        float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
-+        c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
-+    }
-+    if (pq != 0) {
-+        c.rgb = mul(BT709_TO_BT2020, pow(c.rgb, 2.2)) * (paper_white / 10000.0);
-+        float3 q = pow(saturate(c.rgb), PQ_M1);
-+        c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2);
-+    }
-+    return c;
-+}
-+"#;
-+
-+    struct Pass {
-+        root: ID3D12RootSignature,
-+        vs: Vec<u8>,
-+        ps: Vec<u8>,
-+        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
-+    }
-+    // SAFETY: D3D12 objects are free-threaded.
-+    unsafe impl Send for Pass {}
-+    // SAFETY: as above.
-+    unsafe impl Sync for Pass {}
-+
-+    fn pass(host: &Host) -> Option<&'static Pass> {
-+        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-+        PASS.get_or_init(|| {
-+            let made = || -> windows::core::Result<Pass> {
-+                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-+                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
-+                // SAFETY: the root signature is inside the pixel shader.
-+                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-+                Ok(Pass { root, vs, ps, made: Mutex::default() })
-+            };
-+            made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
-+        })
-+        .as_ref()
-+    }
-+
-+    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
-+        let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-+        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
-+            return p.clone();
-+        }
-+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
-+        let mut blend = D3D12_BLEND_DESC::default();
-+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-+            BlendEnable: true.into(),
-+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
-+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
-+            BlendOp: D3D12_BLEND_OP_ADD,
-+            SrcBlendAlpha: D3D12_BLEND_ZERO,
-+            DestBlendAlpha: D3D12_BLEND_ONE,
-+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-+            RenderTargetWriteMask: 0x7,
-+            ..Default::default()
-+        };
-+        let mut formats = [DXGI_FORMAT(0); 8];
-+        formats[0] = format;
-+        // SAFETY: the description points at live data and never releases its pointer.
-+        let p = unsafe {
-+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-+                pRootSignature: std::mem::transmute_copy(&pass.root),
-+                VS: code(&pass.vs[..]),
-+                PS: code(&pass.ps[..]),
-+                BlendState: blend,
-+                SampleMask: u32::MAX,
-+                RasterizerState: D3D12_RASTERIZER_DESC {
-+                    FillMode: D3D12_FILL_MODE_SOLID,
-+                    CullMode: D3D12_CULL_MODE_NONE,
-+                    DepthClipEnable: true.into(),
-+                    ..Default::default()
-+                },
-+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-+                NumRenderTargets: 1,
-+                RTVFormats: formats,
-+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-+                ..Default::default()
-+            };
-+            host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
-+        }
-+        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
-+        .ok();
-+        made.push((format.0, p.clone()));
-+        p
-+    }
-+
-+    fn takes(format: DXGI_FORMAT) -> bool {
-+        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
-+            .contains(&format)
-+    }
-+
-+    /// Whether a picture can be blended over a back buffer of `format`.
-+    pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-+        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
-+    }
-+
-+    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-+    /// blended over `back` (a copy destination, left so) at `at`.
-+    #[allow(clippy::too_many_arguments)]
-+    pub(super) fn draw(
-+        host: &Host,
-+        list: &ID3D12GraphicsCommandList,
-+        back: &ID3D12Resource,
-+        format: DXGI_FORMAT,
-+        (width, height): (u32, u32),
-+        picture: &ID3D12Resource,
-+        pitch: u32,
-+        at: (u32, u32),
-+        size: (u32, u32),
-+    ) -> bool {
-+        if !takes(format) || at.0 >= width || at.1 >= height {
-+            return false;
-+        }
-+        let Some(pass) = pass(host) else { return false };
-+        let Some(pipeline) = pipeline(host, pass, format) else { return false };
-+        let rtv = host.rtv(0, Some(back), None);
-+        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-+        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
-+        let rect = RECT {
-+            left: at.0 as i32,
-+            top: at.1 as i32,
-+            right: (at.0 + size.0).min(width) as i32,
-+            bottom: (at.1 + size.1).min(height) as i32,
-+        };
-+        // SAFETY: an open list; live resources; the pass lives as long as the process.
-+        unsafe {
-+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-+            list.SetGraphicsRootSignature(&pass.root);
-+            list.SetPipelineState(&pipeline);
-+            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-+            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
-+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
-+            list.RSSetViewports(&[D3D12_VIEWPORT {
-+                TopLeftX: 0.0,
-+                TopLeftY: 0.0,
-+                Width: width as f32,
-+                Height: height as f32,
-+                MinDepth: 0.0,
-+                MaxDepth: 1.0,
-+            }]);
-+            list.RSSetScissorRects(&[rect]);
-+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-+            list.DrawInstanced(3, 1, 0, 0);
-+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
-+        }
-+        true
-+    }
-+}
-+
  /// The copy of the drawn panel into the back buffer (D3D12).
  mod copy {
      use std::sync::Mutex;
@@ -473,15 +454,15 @@ index 9e8df02..3a2a38c 100644
      use windows::Win32::Graphics::Direct3D12::*;
      use windows::Win32::Graphics::Dxgi::Common::*;
  
--    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode, perf, raster, scale, size};
+-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode_with_white, perf, raster, scale, size};
 +    use super::{
-+        LIST, Look, PLACES, Panel, Picture, Place, SLOTS, SPEED_DRAWN, SPEED_OUT_H, Texel, changed_panel, encode, perf, raster, scale, size,
++        LIST, Look, PLACES, Panel, Picture, Place, SLOTS, SPEED_DRAWN, SPEED_OUT_H, Texel, changed_panel, encode_with_white, perf, raster, scale, size,
 +        gauge_menu_at, speed_at, wake_gauge_drawer, Layout, MenuLook,
 +    };
  
      /// A place's drawn panel: an upload buffer laid out as a texture of the
      /// back buffer's format, for one output, and the number of the panel in
-@@ -836,6 +1235,8 @@ mod copy {
+@@ -899,6 +1173,8 @@ mod copy {
          buffer: ID3D12Resource,
          footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
          inset: u32,
@@ -490,33 +471,32 @@ index 9e8df02..3a2a38c 100644
      }
  
      /// Between the corner's panel and the output's edges, before scaling.
-@@ -852,7 +1253,7 @@ mod copy {
-         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
-     }
- 
--    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
-+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
- 
-     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
-         Some(match format {
-@@ -923,7 +1324,41 @@ mod copy {
+@@ -1061,7 +1337,49 @@ mod copy {
          };
          // SAFETY: the new mapped buffer holds pitch bytes for each row.
-         unsafe { encode(picture, texel, data, pitch as usize) };
+         unsafe { encode_with_white(picture, texel, data, pitch as usize, output.pq_white) };
 -        Some(Prepared { buffer, footprint, inset })
 +        Some(Prepared { buffer, footprint, inset, blend: false })
 +    }
 +
-+    /// The speedometer's picture in an upload buffer: RGBA rows as they are, for the blend pass;
++    /// The speedometer's picture in an upload buffer: RGBA rows as they are and its glass's behind
++    /// them, for the blend pass;
 +    /// or, where the back buffer's format has no blend pass, laid over its plate's colour and
 +    /// copied solid like the panels.
-+    fn prepare_gauge(host: &crate::host::Host, picture: &super::gauge::Rgba, format: DXGI_FORMAT, texel: Texel) -> Option<Prepared> {
-+        if super::blend::ready(host, format) {
++    fn prepare_gauge(host: &crate::host::Host, picture: &super::gauge::Rgba, output: Output, texel: Texel) -> Option<Prepared> {
++        if super::blend::ready(host, output.format) {
 +            let pitch = u64::from(picture.width) * 4;
-+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-+            // SAFETY: the new mapped buffer holds the picture's rows, `pitch` bytes each; nothing
-+            // reads it yet.
-+            unsafe { std::ptr::copy_nonoverlapping(picture.pixels.as_ptr().cast::<u8>(), data, picture.pixels.len() * 4) };
++            let rows = (pitch * u64::from(picture.height)) as usize;
++            if picture.pixels.len() * 4 != rows || picture.glass.len() * 4 != rows {
++                return None;
++            }
++            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, 2 * rows as u64)?;
++            // SAFETY: the new mapped buffer holds the picture's rows, `pitch` bytes each, and as
++            // many of its glass behind them; nothing reads it yet.
++            unsafe {
++                std::ptr::copy_nonoverlapping(picture.pixels.as_ptr().cast::<u8>(), data, rows);
++                std::ptr::copy_nonoverlapping(picture.glass.as_ptr().cast::<u8>(), data.add(rows), rows);
++            }
 +            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
 +                Offset: 0,
 +                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -538,18 +518,107 @@ index 9e8df02..3a2a38c 100644
 +                [0, 1, 2].map(|i| (f32::from(p[i]) * a + PLATE[i] * (1.0 - a)).round() as u8)
 +            })
 +            .collect();
-+        prepare(host, &Picture { width: picture.width, height: picture.height, pixels }, format, texel, 0)
++        prepare(host, &Picture { width: picture.width, height: picture.height, pixels }, output, texel, 0)
      }
  
      pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
-@@ -978,12 +1413,73 @@ mod copy {
-             *drawn = None;
+@@ -1076,7 +1394,8 @@ mod copy {
+     /// the copy-destination state, `width` x `height` of `format`), drawing
+     /// a panel first if it changed. Returns the buffers copied from, which
+     /// the caller keeps until the list has run; `None` if nothing was
+-    /// recorded.
++    /// recorded. Without the speedometer (`gauge_too`) where
++    /// [`record_gauge`] drew it.
+     pub(crate) fn record(
+         host: &crate::host::Host,
+         list: &ID3D12GraphicsCommandList,
+@@ -1084,6 +1403,7 @@ mod copy {
+         format: DXGI_FORMAT,
+         width: u32,
+         height: u32,
++        gauge_too: bool,
+     ) -> Option<Vec<ID3D12Resource>> {
+         let texel = texel(format)?;
+         let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+@@ -1099,6 +1419,7 @@ mod copy {
+             let visible = match place {
+                 Place::Middle => menu,
+                 Place::Alert => room.reserve_alert,
++                Place::Speed => gauge_too && shown(place),
+                 _ => shown(place),
+             };
+             if !visible {
+@@ -1111,7 +1432,7 @@ mod copy {
+             match place {
+                 Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
+                 Place::Top => room.top_bottom = y + h,
+-                Place::Middle | Place::Alert => {}
++                Place::Middle | Place::Alert | Place::Side | Place::Speed => {}
+             }
+             buffers.push(buffer);
          }
-         let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, number: 0 });
-+        // The side's Evail menu is drawn by `list.rs`, in Darner's look, at the output's size.
-+        // Evail Speedometer's small menu (2026-12-15) by `gauge.rs`, dark glass blended over the
-+        // frame above the gauge's corner.
+@@ -1128,6 +1449,9 @@ mod copy {
+         place: Place,
+         room: Room,
+     ) -> Option<(ID3D12Resource, [u32; 4])> {
++        if matches!(place, Place::Side | Place::Speed) {
++            return record_own(host, list, back, output, texel, place, super::clear::Way::default());
++        }
+         let Output { width, height, .. } = output;
+         if place == Place::Corner && perf::off_present() {
+             let ready = perf::drawn(output)?;
+@@ -1147,6 +1471,110 @@ mod copy {
+         record_prepared(list, back, width, height, place, room, d.panel.as_ref()?)
+     }
+ 
++    /// The Evail menu's or the speedometer's picture ([`Place::Side`], [`Place::Speed`]): what it
++    /// was drawn for, the upload buffer and the number of what is in it.
++    struct Own {
++        output: Output,
++        panel: Option<Prepared>,
++        number: u64,
++    }
++
++    static OWN: [Mutex<Option<Own>>; 2] = [const { Mutex::new(None) }; 2];
++
++    /// Records Evail's speedometer alone into `back`, before the title's interface planes go over
++    /// it: what the game shows there is never behind the gauge, which fades toward its right side
++    /// for it (`super::clear`). As [`record`] otherwise.
++    pub(crate) fn record_gauge(
++        host: &crate::host::Host,
++        list: &ID3D12GraphicsCommandList,
++        back: &ID3D12Resource,
++        format: DXGI_FORMAT,
++        width: u32,
++        height: u32,
++    ) -> Option<ID3D12Resource> {
++        let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
++        let output = Output::new(Place::Speed, width, height, format, hdr_white);
++        let way = super::clear::step(std::time::Instant::now());
++        record_own(host, list, back, output, texel(format)?, Place::Speed, way).map(|(buffer, _)| buffer)
++    }
++
++    /// [`record_one`] for Evail's menu and its speedometer, which are pictures of their own and no
++    /// [`Panel`]s; the speedometer faded as `way` has it.
++    fn record_own(
++        host: &crate::host::Host,
++        list: &ID3D12GraphicsCommandList,
++        back: &ID3D12Resource,
++        output: Output,
++        texel: Texel,
++        place: Place,
++        way: super::clear::Way,
++    ) -> Option<(ID3D12Resource, [u32; 4])> {
++        let Output { width, height, format, .. } = output;
++        let mut drawn = OWN[usize::from(place == Place::Speed)].lock().unwrap_or_else(|e| e.into_inner());
++        if drawn.as_ref().is_some_and(|d| d.output != output) {
++            *drawn = None;
++        }
++        let d = drawn.get_or_insert_with(|| Own { output, panel: None, number: 0 });
 +        if place == Place::Side {
++            // The side's Evail menu is drawn by `list.rs`, in Darner's look, at the output's size.
++            // Evail Speedometer's small menu (2026-12-15) by `gauge.rs`, dark glass blended over the
++            // frame above the gauge's corner.
 +            let fresh = LIST
 +                .lock()
 +                .unwrap_or_else(|e| e.into_inner())
@@ -559,30 +628,18 @@ index 9e8df02..3a2a38c 100644
 +            if let Some((number, menu)) = fresh {
 +                if menu.look == MenuLook::Gauge {
 +                    if let Some(picture) = super::gauge::render_menu(&menu, Layout::now().drawn_height(height)) {
-+                        d.panel = Some(prepare_gauge(host, &picture, format, texel)?);
++                        d.panel = Some(prepare_gauge(host, &picture, output, texel)?);
 +                        d.number = number;
 +                    }
 +                } else if let Some(picture) = super::list::render(&menu, width, height) {
-+                    d.panel = Some(prepare(host, &picture, format, texel, (width / 40).max(8))?);
++                    d.panel = Some(prepare(host, &picture, output, texel, (width / 40).max(8))?);
 +                    d.number = number;
 +                }
 +            }
-+            let panel = d.panel.as_ref()?;
-+            if panel.blend {
-+                let f = panel.footprint.Footprint;
-+                if f.Width > width || f.Height > height {
-+                    return None;
-+                }
-+                let at = gauge_menu_at((width, height), (f.Width, f.Height), Layout::now());
-+                return super::blend::draw(host, list, back, format, (width, height), &panel.buffer, f.RowPitch, at, (f.Width, f.Height))
-+                    .then(|| panel.buffer.clone());
-+            }
-+            return record_prepared(list, back, width, height, place, panel);
-+        }
-+        // Evail's speedometer (second version): a gauge of the vehicle's kind, drawn by
-+        // `gauge.rs` on its own thread whenever the reading changes (a few milliseconds the
-+        // present does not wait for) and blended over the frame by its alpha.
-+        if place == Place::Speed {
++        } else {
++            // Evail's speedometer (second version): a gauge of the vehicle's kind, drawn by
++            // `gauge.rs` on its own thread whenever the reading changes (a few milliseconds the
++            // present does not wait for) and blended over the frame by its alpha.
 +            if SPEED_OUT_H.swap(height, Ordering::Relaxed) != height {
 +                wake_gauge_drawer();
 +            }
@@ -591,60 +648,74 @@ index 9e8df02..3a2a38c 100644
 +                if drawn_h != Layout::now().drawn_height(height) {
 +                    return None;
 +                }
-+                d.panel = Some(prepare_gauge(host, &picture, format, texel)?);
++                d.panel = Some(prepare_gauge(host, &picture, output, texel)?);
 +                d.number = number;
 +            }
-+            let panel = d.panel.as_ref()?;
-+            if panel.blend {
-+                let f = panel.footprint.Footprint;
-+                if f.Width > width || f.Height > height {
-+                    return None;
-+                }
-+                let at = speed_at((width, height), (f.Width, f.Height), Layout::now());
-+                return super::blend::draw(host, list, back, format, (width, height), &panel.buffer, f.RowPitch, at, (f.Width, f.Height))
-+                    .then(|| panel.buffer.clone());
-+            }
-+            return record_prepared(list, back, width, height, place, panel);
 +        }
-         let look_of = |panel: &Panel| match place {
-             Place::Middle => {
-                 let s = scale(panel, width, height);
-                 (s > 0).then(|| Look::menu(s))
++        let panel = d.panel.as_ref()?;
++        if way.gone() {
++            return None;
++        }
++        if !panel.blend {
++            // Copied solid: it can only be there or not.
++            return (way.fade < 0.5).then(|| record_prepared(list, back, width, height, place, Room::default(), panel)).flatten();
++        }
++        let f = panel.footprint.Footprint;
++        if f.Width > width || f.Height > height {
++            return None;
++        }
++        let of = (f.Width, f.Height);
++        let at = if place == Place::Side {
++            gauge_menu_at((width, height), of, Layout::now())
++        } else {
++            speed_at((width, height), of, Layout::now())
++        };
++        let picture = super::blend::Painted { buffer: &panel.buffer, pitch: f.RowPitch, size: [f.Width, f.Height] };
++        let how = super::blend::Drawn { fade: way.fade, all: way.all, day: super::day_now(std::time::Instant::now()) };
++        super::blend::draw(host, list, back, format, [width, height], &picture, [at.0, at.1], how, usize::from(place == Place::Speed))
++            .then(|| (panel.buffer.clone(), [at.0, at.1, f.Width, f.Height]))
++    }
+     /// Cache the generation even when it cannot fit. Changing output or
+     /// available space refits the retained source without cloning it again.
+     fn fit_panel(
+@@ -1175,6 +1603,8 @@ mod copy {
+                 let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
+                 fit_alert(&d.source, output, room, dpi, client_height)
              }
-             Place::Corner | Place::Top => corner_look(panel, output),
++            // Drawn by [`record_own`].
 +            Place::Side | Place::Speed => None,
          };
-         if let Some((number, panel)) = changed_panel(place, d.number) {
-             // An unrenderable replacement must not freeze the old panel.
-@@ -1006,7 +1502,7 @@ mod copy {
-         place: Place,
+         // Moving an unchanged picture does not require another upload.
+         if d.output != output || d.look != look {
+@@ -1197,7 +1627,7 @@ mod copy {
+         room: Room,
          panel: &Prepared,
-     ) -> Option<ID3D12Resource> {
+     ) -> Option<(ID3D12Resource, [u32; 4])> {
 -        let Prepared { buffer, footprint, inset } = panel;
 +        let Prepared { buffer, footprint, inset, .. } = panel;
          let inset = *inset;
          let f = footprint.Footprint;
          if f.Width + inset > width || f.Height + inset > height {
-@@ -1016,6 +1512,9 @@ mod copy {
-             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-             Place::Corner => (inset, inset),
+@@ -1208,6 +1638,9 @@ mod copy {
+             Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
              Place::Top => ((width - f.Width) / 2, inset),
+             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
 +            Place::Side => (inset, (height - f.Height) / 2),
 +            // Above the bottom edge by a twelfth of the height (clear of the subtitles' line).
 +            Place::Speed => speed_at((width, height), (f.Width, f.Height), Layout::now()),
          };
          let from = D3D12_TEXTURE_COPY_LOCATION {
              // SAFETY: a borrowed pointer the location never releases.
-@@ -1060,7 +1559,7 @@ mod copy {
+@@ -1252,7 +1685,7 @@ mod copy {
              assert_eq!(panel_scale(), 100);
              for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                  ask_panel_scale(asked);
--                let [menu, corner, banner] = PLACES.map(output);
-+                let [menu, corner, banner, _, _] = PLACES.map(output);
+-                let [menu, corner, banner, alert] = PLACES.map(output);
++                let [menu, corner, banner, alert, _, _] = PLACES.map(output);
                  assert_eq!(corner.panel_percent, Some(kept));
                  assert_eq!(corner == original[1], kept == 100);
                  assert_eq!(menu, original[0]);
-@@ -1098,6 +1597,139 @@ mod copy {
+@@ -1483,6 +1916,139 @@ mod copy {
      }
  }
  
@@ -702,9 +773,9 @@ index 9e8df02..3a2a38c 100644
 +            for p in pictures.into_iter().map(|p| p.expect("drawn")) {
 +                let (w, h) = (p.width, p.height);
 +                let k = height as f32 / 1440.0;
-+                let (mx, my) = ((44.0 * k).round() as u32, (40.0 * k).round() as u32);
++                let (mx, my) = ((42.7 * k).round() as u32, (37.3 * k).round() as u32);
 +                assert_eq!(speed_at((width, height), (w, h), l), (width - w - mx, height - h - my), "{width}x{height}");
-+                let bottom = (1050.0 * k).round() as u32;
++                let bottom = (1052.7 * k).round() as u32;
 +                assert_eq!(gauge_menu_at((width, height), (w, h), l), (width - w - mx, bottom - h), "{width}x{height}");
 +            }
 +        }
@@ -784,6 +855,533 @@ index 9e8df02..3a2a38c 100644
  #[cfg(test)]
  mod theme_tests {
      use super::*;
+diff --git a/crates/larp-gpu/src/overlay/blend.rs b/crates/larp-gpu/src/overlay/blend.rs
+new file mode 100644
+index 0000000..b74bb25
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/blend.rs
+@@ -0,0 +1,521 @@
++//! Draws Evail's speedometer and its small menu over the frame, on the same frosted glass as the
++//! title's own map (2026-12-16): the picture behind them blurred, with the map's colours over it,
++//! light by day and dark by night, in the map's light frame. What is painted on the glass
++//! (`gauge.rs`) comes from an upload buffer (after Darner's see-through pass, host/overlay.rs).
++//!
++//! The glass, measured on the title's map at every hour of the game's clock: some 46 % of the
++//! blurred picture and 54 % of a colour, mixed as they are shown and not as light. The map has two
++//! colours by day and two by night, its roads' and its land's.
++
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use windows::Win32::Foundation::RECT;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::core::s;
++
++use crate::host::{Host, transition};
++
++const SOURCE: &str = r#"
++#define RS "RootConstants(num32BitConstants=24, b0), SRV(t0), DescriptorTable(SRV(t1)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
++cbuffer Set : register(b0) {
++    uint left; uint top; uint pitch; uint glass_at;
++    uint wide; uint high; uint linear_light; uint pq;
++    float2 behind_at; float2 behind_size;
++    float3 road; float paper_white;
++    float3 land; float day;
++    float fade; float whole; float scale; float block;
++};
++ByteAddressBuffer picture : register(t0);
++Texture2D<float4> behind : register(t1);
++SamplerState stretch : register(s0);
++static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
++static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
++static const float3x3 BT709_TO_BT2020 = {
++    0.6274039, 0.3292830, 0.0433131,
++    0.0690973, 0.9195404, 0.0113623,
++    0.0163914, 0.0880133, 0.8955953,
++};
++static const float3x3 BT2020_TO_BT709 = {
++    1.6604910, -0.5876411, -0.0728499,
++    -0.1245505, 1.1328999, -0.0083494,
++    -0.0181508, -0.1005789, 1.1187297,
++};
++[RootSignature(RS)]
++float4 corner(uint i : SV_VertexID) : SV_Position {
++    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
++}
++// The frame's colour as it is shown (sRGB), and back.
++float3 shown(float3 c) {
++    if (pq != 0) {
++        float3 p = pow(saturate(c), 1.0 / PQ_M2);
++        float3 nits = 10000.0 * pow(max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);
++        return pow(saturate(mul(BT2020_TO_BT709, nits / paper_white)), 1.0 / 2.2);
++    }
++    if (linear_light != 0) {
++        c = saturate(c);
++        return lerp(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, step(c, 0.0031308));
++    }
++    return c;
++}
++float3 stored(float3 c) {
++    if (linear_light != 0) {
++        c = lerp(pow((c + 0.055) / 1.055, 2.4), c / 12.92, step(c, 0.04045));
++    }
++    if (pq != 0) {
++        c = mul(BT709_TO_BT2020, pow(c, 2.2)) * (paper_white / 10000.0);
++        float3 q = pow(saturate(c), PQ_M1);
++        c = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2);
++    }
++    return c;
++}
++// The frame behind the glass, a block of its pixels to each of these.
++[RootSignature(RS)]
++float4 shrink(float4 at : SV_Position) : SV_Target {
++    float3 sum = 0;
++    for (int y = 0; y < 4; y++) {
++        for (int x = 0; x < 4; x++) {
++            float2 p = (floor(at.xy) + (float2(x, y) + 0.5) / 4.0) * block;
++            sum += shown(behind.SampleLevel(stretch, p / behind_size, 0).rgb);
++        }
++    }
++    return float4(sum / 16.0, 1.0);
++}
++float4 word(uint at) {
++    uint w = picture.Load(at);
++    return float4(w & 255, (w >> 8) & 255, (w >> 16) & 255, w >> 24) / 255.0;
++}
++// What is painted on the glass at `p`, times its alpha; what is drawn light on the night's glass
++// is drawn dark on the day's.
++float4 painted(int2 p) {
++    if (any(p < 0) || any(p >= int2(wide, high))) {
++        return 0;
++    }
++    uint at = uint(p.y) * pitch + uint(p.x) * 4;
++    float4 c = word(at);
++    float ink = word(at + glass_at).a * day;
++    // White to near black, as the game's own text; a colour to a deeper one.
++    float most = max(c.r, max(c.g, c.b));
++    float hue = smoothstep(0.15, 0.4, most - min(c.r, min(c.g, c.b)));
++    float3 dark = lerp(float3(26, 30, 40) / 255.0 + (1.0 - c.rgb) * 0.9, c.rgb * 0.42, hue);
++    return float4(lerp(c.rgb, dark, ink) * c.a, c.a);
++}
++[RootSignature(RS)]
++float4 shade(float4 at : SV_Position) : SV_Target {
++    // Kept inside the picture: helper lanes past its edge must not read
++    // outside the buffer (a root view has no bounds check).
++    int2 p = clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1);
++    float4 g = word(uint(p.y) * pitch + uint(p.x) * 4 + glass_at);
++    float4 c = painted(p);
++    float across = (float(p.x) + 0.5) / float(wide);
++    // Looked past, the gauge goes out of focus and out of sight toward its right side.
++    float soft = smoothstep(0.1, 1.0, across) * fade;
++    if (soft > 0.01) {
++        float4 sum = 0;
++        float all_of = 0;
++        for (int y = -2; y <= 2; y++) {
++            for (int x = -2; x <= 2; x++) {
++                float w = exp(-0.25 * float(x * x + y * y));
++                sum += painted(p + int2(round(float2(x, y) * 1.5 * scale))) * w;
++                all_of += w;
++            }
++        }
++        c = lerp(c, sum / all_of, soft);
++    }
++    if (g.x > 0.0) {
++        float3 blurred = 0;
++        float all_of = 0;
++        for (int y = -3; y <= 3; y++) {
++            for (int x = -3; x <= 3; x++) {
++                float2 off = float2(x, y) * 1.5;
++                float w = exp(-dot(off, off) / (2.0 * 2.25 * 2.25));
++                blurred += behind.SampleLevel(stretch, (at.xy - behind_at + off * block) / behind_size, 0).rgb * w;
++                all_of += w;
++            }
++        }
++        float3 glass = lerp(lerp(road, land, g.y), blurred / all_of, 0.46);
++        glass += (1.0 - glass) * 0.22 * g.z;
++        // Half a step of noise, so that the soft picture shows no steps.
++        glass += (frac(52.9829189 * frac(dot(floor(at.xy), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
++        c += float4(saturate(glass), 1.0) * g.x * (1.0 - c.a);
++    }
++    float gone = smoothstep(lerp(0.05, -0.9, whole), lerp(0.85, 0.0, whole), across) * lerp(0.94, 1.0, whole) * fade;
++    float a = c.a * (1.0 - gone);
++    return float4(stored(saturate(c.rgb / max(c.a, 1e-4))), a);
++}
++"#;
++
++/// A colour of the map's, as shown.
++const fn rgb(r: u8, g: u8, b: u8) -> [f32; 3] {
++    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
++}
++
++/// The map's two colours, its roads' and its land's, by night and by day.
++const NIGHT: [[f32; 3]; 2] = [rgb(101, 100, 114), rgb(19, 23, 51)];
++const DAY: [[f32; 3]; 2] = [rgb(199, 196, 200), rgb(177, 181, 187)];
++
++/// The blocks of pixels the frame behind the glass is shrunk by at 1440p, and how much of it
++/// round the glass takes part in the blur.
++const BLOCK: f32 = 8.0;
++const MARGIN: f32 = 40.0;
++/// The shrunk picture's format: as shown, finer than eight bits.
++const SHRUNK: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
++/// Views in the ring: two to a drawing; a view lasts until its list has run.
++const VIEWS: u32 = 128;
++/// Textures not used any more are kept this long for the lists that still name them.
++const KEPT: Duration = Duration::from_secs(3);
++
++struct Pass {
++    root: ID3D12RootSignature,
++    vs: Vec<u8>,
++    ps: Vec<u8>,
++    shrink: ID3D12PipelineState,
++    views: ID3D12DescriptorHeap,
++    cpu: usize,
++    gpu: u64,
++    step: u32,
++    next: AtomicU32,
++    made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
++}
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for Pass {}
++// SAFETY: as above.
++unsafe impl Sync for Pass {}
++
++fn pass(host: &Host) -> Option<&'static Pass> {
++    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
++    PASS.get_or_init(|| Pass::new(host).inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok())
++        .as_ref()
++}
++
++impl Pass {
++    fn new(host: &Host) -> windows::core::Result<Pass> {
++        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
++        let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
++        let shrink = crate::host::compile(SOURCE, s!("shrink"), s!("ps_5_1"))?;
++        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++        // SAFETY: the root signature is inside the pixel shader; plain heap creation and queries.
++        unsafe {
++            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &ps[..])?;
++            let views: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                Type: kind,
++                NumDescriptors: VIEWS,
++                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                NodeMask: 0,
++            })?;
++            Ok(Pass {
++                shrink: made(host, &root, &vs, &shrink, SHRUNK, false)?,
++                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
++                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
++                step: host.device.GetDescriptorHandleIncrementSize(kind),
++                views,
++                next: AtomicU32::new(0),
++                root,
++                vs,
++                ps,
++                made: Mutex::default(),
++            })
++        }
++    }
++
++    fn pipeline(&self, host: &Host, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
++        let mut kept = self.made.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some((_, p)) = kept.iter().find(|m| m.0 == format.0) {
++            return p.clone();
++        }
++        let p = made(host, &self.root, &self.vs, &self.ps, format, true)
++            .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
++            .ok();
++        kept.push((format.0, p.clone()));
++        p
++    }
++
++    /// A view of `texture` (texels as `format`) for pixel shaders, in the ring.
++    fn view(&self, host: &Host, texture: &ID3D12Resource, format: DXGI_FORMAT) -> D3D12_GPU_DESCRIPTOR_HANDLE {
++        let slot = self.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
++        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++            Format: format,
++            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
++            },
++        };
++        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + (slot * self.step) as usize };
++        // SAFETY: a slot of our heap, and a live texture.
++        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), cpu) };
++        crate::shows::wrote(cpu, Some(texture), "as the overlay's view of the frame behind it");
++        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot * self.step) }
++    }
++}
++
++fn made(host: &Host, root: &ID3D12RootSignature, vs: &[u8], ps: &[u8], format: DXGI_FORMAT, over: bool) -> windows::core::Result<ID3D12PipelineState> {
++    let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
++    let mut blend = D3D12_BLEND_DESC::default();
++    blend.RenderTarget[0] = if over {
++        D3D12_RENDER_TARGET_BLEND_DESC {
++            BlendEnable: true.into(),
++            SrcBlend: D3D12_BLEND_SRC_ALPHA,
++            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
++            BlendOp: D3D12_BLEND_OP_ADD,
++            SrcBlendAlpha: D3D12_BLEND_ZERO,
++            DestBlendAlpha: D3D12_BLEND_ONE,
++            BlendOpAlpha: D3D12_BLEND_OP_ADD,
++            RenderTargetWriteMask: 0x7,
++            ..Default::default()
++        }
++    } else {
++        D3D12_RENDER_TARGET_BLEND_DESC { RenderTargetWriteMask: 0xF, ..Default::default() }
++    };
++    let mut formats = [DXGI_FORMAT(0); 8];
++    formats[0] = format;
++    // SAFETY: the description points at live data and never releases its pointer.
++    unsafe {
++        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++            pRootSignature: std::mem::transmute_copy(root),
++            VS: code(vs),
++            PS: code(ps),
++            BlendState: blend,
++            SampleMask: u32::MAX,
++            RasterizerState: D3D12_RASTERIZER_DESC {
++                FillMode: D3D12_FILL_MODE_SOLID,
++                CullMode: D3D12_CULL_MODE_NONE,
++                DepthClipEnable: true.into(),
++                ..Default::default()
++            },
++            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++            NumRenderTargets: 1,
++            RTVFormats: formats,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
++    }
++}
++
++fn takes(format: DXGI_FORMAT) -> bool {
++    [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT].contains(&format)
++}
++
++/// Whether a picture can be blended over a back buffer of `format`.
++pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
++    takes(format) && pass(host).is_some_and(|p| p.pipeline(host, format).is_some())
++}
++
++/// The copy of the frame behind a picture, and the same shrunk; both rest readable by pixel
++/// shaders.
++struct Behind {
++    copy: ID3D12Resource,
++    small: ID3D12Resource,
++    size: [u32; 2],
++    small_size: [u32; 2],
++    format: DXGI_FORMAT,
++}
++
++/// One for the gauge and one for its menu.
++static BEHIND: [Mutex<Option<Behind>>; 2] = [const { Mutex::new(None) }; 2];
++static OLD: Mutex<Vec<(Instant, Behind)>> = Mutex::new(Vec::new());
++
++const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++
++fn texture(host: &Host, size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> Option<ID3D12Resource> {
++    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++        Width: u64::from(size[0]),
++        Height: size[1],
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        Format: format,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        Flags: flags,
++        ..Default::default()
++    };
++    let mut made: Option<ID3D12Resource> = None;
++    // SAFETY: plain creation of a texture.
++    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }
++        .inspect_err(|e| tracing::warn!(error = %e, "overlay: no texture for the frame behind the glass"))
++        .ok()?;
++    made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, t))
++}
++
++impl Behind {
++    fn new(host: &Host, size: [u32; 2], small_size: [u32; 2], format: DXGI_FORMAT) -> Option<Behind> {
++        Some(Behind {
++            copy: texture(host, size, format, D3D12_RESOURCE_FLAG_NONE)?,
++            small: texture(host, small_size, SHRUNK, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?,
++            size,
++            small_size,
++            format,
++        })
++    }
++}
++
++/// The piece of an output of `out` that shines through a picture of `size` at `at`, `margin` round
++/// it taken in: left, top, right, bottom.
++fn around(out: [u32; 2], at: [u32; 2], size: [u32; 2], margin: u32) -> [u32; 4] {
++    [
++        at[0].saturating_sub(margin),
++        at[1].saturating_sub(margin),
++        (at[0] + size[0] + margin).min(out[0]),
++        (at[1] + size[1] + margin).min(out[1]),
++    ]
++}
++
++/// How a picture is drawn: how far it is faded toward its right side (0 not, 1 as far as it goes),
++/// how much of it that takes (0 the right side, 1 all of it), and how much of the day's colours it
++/// has (0 the night's).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) struct Drawn {
++    pub fade: f32,
++    pub all: f32,
++    pub day: f32,
++}
++
++/// The picture of [`draw`]: rows of RGBA `pitch` bytes apart, and behind them as many of its glass
++/// (`super::gauge::Rgba`).
++pub(super) struct Painted<'a> {
++    pub buffer: &'a ID3D12Resource,
++    pub pitch: u32,
++    pub size: [u32; 2],
++}
++
++/// Records `picture` drawn over `back` (a copy destination of `out` pixels, left so) at `at`;
++/// `slot` is the gauge's (1) or its menu's (0).
++#[allow(clippy::too_many_arguments)]
++pub(super) fn draw(
++    host: &Host,
++    list: &ID3D12GraphicsCommandList,
++    back: &ID3D12Resource,
++    format: DXGI_FORMAT,
++    out: [u32; 2],
++    picture: &Painted<'_>,
++    at: [u32; 2],
++    how: Drawn,
++    slot: usize,
++) -> bool {
++    if !takes(format) || at[0] >= out[0] || at[1] >= out[1] {
++        return false;
++    }
++    let Some(pass) = pass(host) else { return false };
++    let Some(pipeline) = pass.pipeline(host, format) else { return false };
++    let k = out[1] as f32 / 1440.0;
++    let block = (BLOCK * k).round().max(2.0);
++    let [x0, y0, x1, y1] = around(out, at, picture.size, (MARGIN * k).round() as u32);
++    let size = [x1 - x0, y1 - y0];
++    let small_size = size.map(|v| (v as f32 / block).ceil() as u32);
++
++    let now = Instant::now();
++    let mut kept = BEHIND[slot].lock().unwrap_or_else(|e| e.into_inner());
++    if kept.as_ref().is_none_or(|b| b.size != size || b.format != format || b.small_size != small_size) {
++        let mut old = OLD.lock().unwrap_or_else(|e| e.into_inner());
++        old.retain(|(since, _)| now.saturating_duration_since(*since) < KEPT);
++        if let Some(b) = kept.take() {
++            old.push((now, b));
++        }
++        *kept = Behind::new(host, size, small_size, format);
++        // A new texture can have an old one's address.
++        crate::host::invalidate_target_views();
++    }
++    let Some(behind) = kept.as_ref() else { return false };
++
++    let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
++    let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
++    let colour = |i: usize| [0, 1, 2].map(|c: usize| (NIGHT[i][c] + (DAY[i][c] - NIGHT[i][c]) * how.day).to_bits());
++    let (road, land) = (colour(0), colour(1));
++    let [pw, ph] = picture.size;
++    // The shrunk picture covers whole blocks: a little past the copy's right and lower edge.
++    let of = |size: [f32; 2], at: [f32; 2]| {
++        [
++            at[0].to_bits(), at[1].to_bits(), size[0].to_bits(), size[1].to_bits(),
++            road[0], road[1], road[2], crate::hdr::paper_white().to_bits(),
++            land[0], land[1], land[2], how.day.to_bits(),
++            how.fade.to_bits(), how.all.to_bits(), k.to_bits(), block.to_bits(),
++        ]
++    };
++    let head = [at[0], at[1], picture.pitch, picture.pitch * ph, pw.max(1), ph.max(1), linear, pq];
++    let shrinking = of(size.map(|v| v as f32), [0.0; 2]);
++    let drawing = of(small_size.map(|v| v as f32 * block), [x0 as f32, y0 as f32]);
++    let view_of_copy = pass.view(host, &behind.copy, format);
++    let view_of_small = pass.view(host, &behind.small, SHRUNK);
++    let place = |width: u32, height: u32| D3D12_VIEWPORT {
++        TopLeftX: 0.0,
++        TopLeftY: 0.0,
++        Width: width as f32,
++        Height: height as f32,
++        MinDepth: 0.0,
++        MaxDepth: 1.0,
++    };
++    let whole = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
++        // SAFETY: a borrowed pointer the location never releases.
++        pResource: unsafe { std::mem::transmute_copy(texture) },
++        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++    };
++    // SAFETY: an open list; live resources; the piece lies in the back buffer and fills the copy;
++    // the pass lives as long as the process, the textures until no list names them.
++    unsafe {
++        list.ResourceBarrier(&[
++            transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
++            transition(&behind.copy, REST, D3D12_RESOURCE_STATE_COPY_DEST),
++            transition(&behind.small, REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
++        ]);
++        let piece = D3D12_BOX { left: x0, top: y0, front: 0, right: x1, bottom: y1, back: 1 };
++        list.CopyTextureRegion(&whole(&behind.copy), 0, 0, 0, &whole(back), Some(&piece));
++        list.ResourceBarrier(&[
++            transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
++            transition(&behind.copy, D3D12_RESOURCE_STATE_COPY_DEST, REST),
++        ]);
++        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
++        list.SetGraphicsRootSignature(&pass.root);
++        list.SetGraphicsRoot32BitConstants(0, head.len() as u32, head.as_ptr().cast(), 0);
++        list.SetGraphicsRootShaderResourceView(1, picture.buffer.GetGPUVirtualAddress());
++        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
++
++        let target = host.rtv(0, Some(&behind.small), None);
++        list.SetPipelineState(&pass.shrink);
++        list.SetGraphicsRoot32BitConstants(0, shrinking.len() as u32, shrinking.as_ptr().cast(), head.len() as u32);
++        list.SetGraphicsRootDescriptorTable(2, view_of_copy);
++        list.OMSetRenderTargets(1, Some(&target), false, None);
++        list.RSSetViewports(&[place(small_size[0], small_size[1])]);
++        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: small_size[0] as i32, bottom: small_size[1] as i32 }]);
++        list.DrawInstanced(3, 1, 0, 0);
++        list.ResourceBarrier(&[transition(&behind.small, D3D12_RESOURCE_STATE_RENDER_TARGET, REST)]);
++
++        let target = host.rtv(0, Some(back), None);
++        list.SetPipelineState(&pipeline);
++        list.SetGraphicsRoot32BitConstants(0, drawing.len() as u32, drawing.as_ptr().cast(), head.len() as u32);
++        list.SetGraphicsRootDescriptorTable(2, view_of_small);
++        list.OMSetRenderTargets(1, Some(&target), false, None);
++        list.RSSetViewports(&[place(out[0], out[1])]);
++        list.RSSetScissorRects(&[RECT {
++            left: at[0] as i32,
++            top: at[1] as i32,
++            right: (at[0] + pw).min(out[0]) as i32,
++            bottom: (at[1] + ph).min(out[1]) as i32,
++        }]);
++        list.DrawInstanced(3, 1, 0, 0);
++        list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
++    }
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_shaders_compile() {
++        for (entry, target) in [(s!("corner"), s!("vs_5_1")), (s!("shrink"), s!("ps_5_1")), (s!("shade"), s!("ps_5_1"))] {
++            crate::host::compile(SOURCE, entry, target).expect("compiled");
++        }
++    }
++
++    #[test]
++    fn the_frame_round_the_glass_stays_on_the_output() {
++        assert_eq!(around([2560, 1440], [2217, 1060], [300, 343], 40), [2177, 1020, 2557, 1440]);
++        assert_eq!(around([1280, 720], [10, 5], [150, 170], 20), [0, 0, 180, 195]);
++    }
++}
 diff --git a/crates/larp-gpu/src/overlay/canvas.rs b/crates/larp-gpu/src/overlay/canvas.rs
 new file mode 100644
 index 0000000..65dbc30
@@ -1258,12 +1856,472 @@ index 0000000..65dbc30
 +        }
 +    }
 +}
+diff --git a/crates/larp-gpu/src/overlay/clear.rs b/crates/larp-gpu/src/overlay/clear.rs
+new file mode 100644
+index 0000000..e53a6f4
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/clear.rs
+@@ -0,0 +1,453 @@
++//! Lets the game's own choices show where Evail's speedometer stands (2026-12-16): what the game
++//! writes in the lower right corner, for what one holds in the hand, a car or a race, came up
++//! behind the gauge.
++//!
++//! Below a 4K output the title hands the display its interface as a plane of its own
++//! (`crate::planes`), clear where nothing is drawn. The gauge is drawn under that plane, and some
++//! twenty times a second the piece of the plane over the gauge is copied to where the processor
++//! reads it. While something is drawn there the gauge stays where it is and fades toward its right
++//! side, out of focus, as something one does not quite look at; a moment after it is gone the
++//! gauge is whole again. Only what covers most of it (a car's card, a message on
++//! the phone) makes it go altogether.
++//!
++//! With one plane (a 4K output) the title lays its interface over the picture itself: there is
++//! nothing to look at, and the gauge stays as it is, on top.
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::core::Interface;
++
++/// Between two looks at the plane.
++const LOOK_EVERY: Duration = Duration::from_millis(45);
++/// A look whose answer has not come by then was lost (its list did not run): asked anew.
++const LOOK_LOST: Duration = Duration::from_secs(1);
++/// So many looks in a row must find something, so that a marker passing by moves nothing.
++const FOUND_LOOKS: u32 = 2;
++/// The gauge is whole again when nothing was there for this long.
++const BACK_AFTER: Duration = Duration::from_millis(600);
++/// No step for this long: the gauge was hidden, and comes up anew.
++const HIDDEN_FOR: Duration = Duration::from_millis(400);
++/// Without an answer for this long the gauge shows whatever is there.
++const UNHEARD: Duration = Duration::from_millis(1200);
++/// How long the fade takes, and the way back, in seconds.
++const OUT_TAKES: f32 = 0.3;
++const IN_TAKES: f32 = 0.45;
++
++/// A texel of the interface counts from this alpha on (of 255): the soft edge of a shadow does not.
++const SEEN_ALPHA: u32 = 64;
++/// Every so many texels are read, both ways.
++const STRIDE: usize = 3;
++/// So many of those read must count (some 20 x 20 texels of a 3840 x 2160 plane).
++const ENOUGH: usize = 40;
++
++/// So much of the gauge's left third drawn over, and it goes altogether: from here on a little,
++/// from there on whole.
++const COVERED: [f32; 2] = [0.3, 0.6];
++
++/// How the gauge is faded for this present: `fade` toward its right side (0 not, 1 as far as it
++/// goes), `all` how much of it goes (0 the right side, 1 the whole gauge).
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(super) struct Way {
++    pub fade: f32,
++    pub all: f32,
++}
++
++impl Way {
++    /// Whether nothing of the gauge shows.
++    pub(super) fn gone(self) -> bool {
++        self.fade >= 1.0 && self.all >= 1.0
++    }
++}
++
++/// What a look found over the gauge's place: how many of the texels read, and the part of those
++/// over the gauge's left third.
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Seen {
++    texels: usize,
++    left: f32,
++}
++
++fn smooth(t: f32) -> f32 {
++    let t = t.clamp(0.0, 1.0);
++    t * t * (3.0 - 2.0 * t)
++}
++
++/// Where the gauge is on its way: 0 whole, 1 faded.
++#[derive(Debug)]
++struct Motion {
++    out: f32,
++    /// Whether it is to be faded.
++    away: bool,
++    /// How much of it goes, and how much is to.
++    all: f32,
++    all_to: f32,
++    /// Looks in a row that found something.
++    found: u32,
++    clear_since: Option<Instant>,
++    /// The last look's answer.
++    heard: Option<Instant>,
++    /// The last step, and the first since the gauge shows.
++    at: Option<Instant>,
++    since: Option<Instant>,
++}
++
++impl Motion {
++    const fn new() -> Motion {
++        Motion { out: 1.0, away: true, all: 0.0, all_to: 0.0, found: 0, clear_since: None, heard: None, at: None, since: None }
++    }
++
++    /// A look's answer: what the game draws over the gauge's place.
++    fn hear(&mut self, seen: Seen, now: Instant) {
++        let first = self.heard.is_none();
++        self.heard = Some(now);
++        if seen.texels >= ENOUGH {
++            self.found += 1;
++            self.clear_since = None;
++            if self.found >= FOUND_LOOKS {
++                self.away = true;
++                self.all_to = smooth((seen.left - COVERED[0]) / (COVERED[1] - COVERED[0]));
++            }
++            return;
++        }
++        self.found = 0;
++        let since = *self.clear_since.get_or_insert(now);
++        if first || now.duration_since(since) >= BACK_AFTER {
++            self.away = false;
++        }
++    }
++
++    /// The way at `now`, one step on from the last.
++    fn step(&mut self, now: Instant) -> Way {
++        let passed = self.at.map(|at| now.saturating_duration_since(at));
++        if passed.is_none_or(|p| p > HIDDEN_FOR) {
++            // It was hidden: whole from the left on, once a look found its place clear.
++            *self = Motion { at: Some(now), since: Some(now), ..Motion::new() };
++            return self.way();
++        }
++        let dt = passed.unwrap_or_default().as_secs_f32().min(0.05);
++        self.at = Some(now);
++        let last = self.heard.or(self.since).unwrap_or(now);
++        let away = self.away && now.saturating_duration_since(last) < UNHEARD;
++        if self.out <= 0.0 {
++            self.all = self.all_to;
++        } else if away {
++            let by = dt / OUT_TAKES;
++            self.all = if self.all_to > self.all { (self.all + by).min(self.all_to) } else { (self.all - by).max(self.all_to) };
++        }
++        self.out = if away { (self.out + dt / OUT_TAKES).min(1.0) } else { (self.out - dt / IN_TAKES).max(0.0) };
++        self.way()
++    }
++
++    fn way(&self) -> Way {
++        Way { fade: smooth(self.out), all: self.all }
++    }
++}
++
++static MOTION: Mutex<Motion> = Mutex::new(Motion::new());
++
++/// How the gauge is faded in this present, the looks' answers heard first.
++pub(super) fn step(now: Instant) -> Way {
++    let answer = LOOK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(Look::answer);
++    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(seen) = answer {
++        let was = motion.away;
++        motion.hear(seen, now);
++        if motion.away != was {
++            tracing::info!(
++                texels = seen.texels,
++                left = seen.left,
++                "evail: the speedometer {}",
++                if motion.away { "fades for the game's choices" } else { "is whole again" }
++            );
++        }
++    }
++    motion.step(now)
++}
++/// Whether the gauge fades by itself now (the interface is a plane of its own, and looks at
++/// it are answered).
++pub(super) fn watching(now: Instant) -> bool {
++    let motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
++    motion.heard.is_some_and(|at| now.saturating_duration_since(at) < UNHEARD)
++}
++
++/// The copy of the plane's piece, read by the processor.
++struct Look {
++    buffer: ID3D12Resource,
++    /// The buffer's bytes, mapped for good.
++    data: usize,
++    /// The piece's size in texels, its rows' distance in bytes, and where the number of the look
++    /// is written once its copy is done.
++    size: [u32; 2],
++    pitch: u32,
++    format: DXGI_FORMAT,
++    asked: u32,
++    /// The last number answered; another than `asked` while a look is under way.
++    heard: u32,
++    at: Instant,
++}
++
++static LOOK: Mutex<Option<Look>> = Mutex::new(None);
++
++impl Look {
++    fn rows_bytes(size: [u32; 2], pitch: u32) -> u64 {
++        u64::from(pitch) * u64::from(size[1])
++    }
++
++    fn new(host: &crate::host::Host, size: [u32; 2], format: DXGI_FORMAT, now: Instant) -> Option<Look> {
++        let pitch = (size[0] * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
++        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: Look::rows_bytes(size, pitch) + 4,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let mut buffer: Option<ID3D12Resource> = None;
++        let mut data = std::ptr::null_mut();
++        // SAFETY: plain creation; a readback buffer, mapped whole for as long as it lives.
++        unsafe {
++            host.device
++                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
++                .ok()?;
++            let buffer = buffer?;
++            crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
++            buffer.Map(0, None, Some(&mut data)).ok()?;
++            data.cast::<u8>().add(Look::rows_bytes(size, pitch) as usize).cast::<u32>().write_volatile(0);
++            Some(Look { buffer, data: data as usize, size, pitch, format, asked: 0, heard: 0, at: now })
++        }
++    }
++
++    /// What the piece shows, if a look's copy was done since the last call.
++    fn answer(&mut self) -> Option<Seen> {
++        if self.asked == self.heard {
++            return None;
++        }
++        let rows = Look::rows_bytes(self.size, self.pitch) as usize;
++        let data = self.data as *const u8;
++        // SAFETY: the mapped buffer, whose last word the card writes behind the copy.
++        let done = unsafe { data.add(rows).cast::<u32>().read_volatile() };
++        if done != self.asked {
++            return None;
++        }
++        self.heard = self.asked;
++        // SAFETY: the rows' copy is done, and no other is under way.
++        let bytes = unsafe { std::slice::from_raw_parts(data, rows) };
++        Some(seen(bytes, self.size, self.pitch as usize, self.format))
++    }
++}
++
++/// What a piece of the interface shows, every [`STRIDE`]th texel read.
++fn seen(bytes: &[u8], [width, height]: [u32; 2], pitch: usize, format: DXGI_FORMAT) -> Seen {
++    let ten_bit = format == DXGI_FORMAT_R10G10B10A2_UNORM;
++    let third = width as usize / 3;
++    let (mut texels, mut left, mut left_of) = (0, 0usize, 0usize);
++    for row in bytes.chunks_exact(pitch).take(height as usize).step_by(STRIDE) {
++        for (x, texel) in row[..width as usize * 4].chunks_exact(4).enumerate().step_by(STRIDE) {
++            let alpha = if ten_bit { u32::from(texel[3] >> 6) * 85 } else { u32::from(texel[3]) };
++            let shows = usize::from(alpha >= SEEN_ALPHA);
++            texels += shows;
++            if x < third {
++                left += shows;
++                left_of += 1;
++            }
++        }
++    }
++    Seen { texels, left: left as f32 / left_of.max(1) as f32 }
++}
++/// Whether the interface is to be looked at now.
++pub(super) fn due(now: Instant) -> bool {
++    LOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|l| {
++        let passed = now.saturating_duration_since(l.at);
++        passed >= if l.asked == l.heard { LOOK_EVERY } else { LOOK_LOST }
++    })
++}
++
++/// The piece of a `plane` wide and high in texels that lies over `[x, y, w, h]` of an output
++/// `out` wide and high: left, top, right, bottom.
++fn piece(plane: [u32; 2], out: [u32; 2], [x, y, w, h]: [u32; 4]) -> Option<[u32; 4]> {
++    let to = |v: u32, i: usize, up: bool| {
++        let of = u64::from(v) * u64::from(plane[i]);
++        let by = u64::from(out[i].max(1));
++        ((if up { of.div_ceil(by) } else { of / by }) as u32).min(plane[i])
++    };
++    let r = [to(x, 0, false), to(y, 1, false), to(x + w, 0, true), to(y + h, 1, true)];
++    (r[2] > r[0] && r[3] > r[1]).then_some(r)
++}
++
++/// Records into `list` a copy of what `plane` (the title's interface, read by copies, its texels
++/// as `viewed`) has over `rect` of an output of `out`.
++pub(super) fn ask(
++    host: &crate::host::Host,
++    list: &ID3D12GraphicsCommandList,
++    plane: &ID3D12Resource,
++    viewed: DXGI_FORMAT,
++    out: [u32; 2],
++    rect: [u32; 4],
++    now: Instant,
++) {
++    if ![DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM].contains(&viewed) {
++        return;
++    }
++    let Ok(list2) = list.cast::<ID3D12GraphicsCommandList2>() else { return };
++    // SAFETY: a live resource.
++    let of = unsafe { plane.GetDesc() };
++    let Some([left, top, right, bottom]) = piece([of.Width as u32, of.Height], out, rect) else { return };
++    let size = [right - left, bottom - top];
++    let mut slot = LOOK.lock().unwrap_or_else(|e| e.into_inner());
++    // Another piece, or the last look was lost: a new buffer, the old kept until no list names it.
++    if slot.as_ref().is_none_or(|l| l.size != size || l.format != viewed || l.asked != l.heard) {
++        if let Some(old) = slot.take() {
++            crate::host::retire(old.buffer);
++        }
++        *slot = Look::new(host, size, viewed, now);
++    }
++    let Some(look) = slot.as_mut() else { return };
++    look.asked = look.asked.wrapping_add(1);
++    look.at = now;
++    let to = D3D12_TEXTURE_COPY_LOCATION {
++        // SAFETY: a borrowed pointer the location never releases.
++        pResource: unsafe { std::mem::transmute_copy(&look.buffer) },
++        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                Offset: 0,
++                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: viewed, Width: size[0], Height: size[1], Depth: 1, RowPitch: look.pitch },
++            },
++        },
++    };
++    let from = D3D12_TEXTURE_COPY_LOCATION {
++        // SAFETY: as above.
++        pResource: unsafe { std::mem::transmute_copy(plane) },
++        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++    };
++    let area = D3D12_BOX { left, top, front: 0, right, bottom, back: 1 };
++    // SAFETY: an open list; the piece lies in the plane and fits the buffer, whose last word is
++    // written behind all the list's work before it, the copy with it.
++    unsafe {
++        list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
++        let word = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
++            Dest: look.buffer.GetGPUVirtualAddress() + Look::rows_bytes(size, look.pitch),
++            Value: look.asked,
++        };
++        list2.WriteBufferImmediate(1, &word, Some(&D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const FRAME: Duration = Duration::from_millis(10);
++
++    const NOTHING: Seen = Seen { texels: 0, left: 0.0 };
++    /// Three rows of choices, and a car's card.
++    const CHOICES: Seen = Seen { texels: 2500, left: 0.05 };
++    const CARD: Seen = Seen { texels: 25_000, left: 1.0 };
++
++    /// Steps `m` for `ms` with a look answered every fifth frame; the way at the end.
++    fn run(m: &mut Motion, now: &mut Instant, ms: u64, found: Seen) -> Way {
++        let mut way = m.way();
++        for i in 0..ms / 10 {
++            *now += FRAME;
++            if i % 5 == 0 {
++                m.hear(found, *now);
++            }
++            way = m.step(*now);
++        }
++        way
++    }
++
++    const WHOLE: f32 = 0.0;
++    const FADED: f32 = 1.0;
++
++    #[test]
++    fn the_gauge_fades_for_choices_and_comes_back() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        assert_eq!(m.step(now).fade, FADED, "its left side first");
++        assert_eq!(run(&mut m, &mut now, 600, NOTHING).fade, WHOLE);
++        let way = run(&mut m, &mut now, 500, CHOICES);
++        assert_eq!(way, Way { fade: FADED, all: 0.0 }, "faded while the choices show");
++        assert!(!way.gone(), "and still there");
++        assert_eq!(run(&mut m, &mut now, 400, NOTHING).fade, FADED, "still faded right after");
++        assert_eq!(run(&mut m, &mut now, 900, NOTHING).fade, WHOLE, "and whole again");
++    }
++
++    #[test]
++    fn it_goes_altogether_under_a_card() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        m.step(now);
++        run(&mut m, &mut now, 600, NOTHING);
++        assert!(run(&mut m, &mut now, 900, CARD).gone());
++        // The card gives way to choices: the left side comes up again.
++        assert_eq!(run(&mut m, &mut now, 900, CHOICES), Way { fade: FADED, all: 0.0 });
++        assert_eq!(run(&mut m, &mut now, 1500, NOTHING).fade, WHOLE);
++    }
++
++    #[test]
++    fn one_look_at_a_passing_marker_fades_nothing() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        m.step(now);
++        run(&mut m, &mut now, 600, NOTHING);
++        now += FRAME;
++        m.hear(CHOICES, now);
++        assert_eq!(m.step(now).fade, WHOLE);
++        assert_eq!(run(&mut m, &mut now, 300, NOTHING).fade, WHOLE);
++    }
++
++    #[test]
++    fn it_comes_up_faded_while_choices_show() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        m.step(now);
++        assert_eq!(run(&mut m, &mut now, 2000, CHOICES), Way { fade: FADED, all: 0.0 });
++        // Hidden a while (out of the car), it comes up anew.
++        now += Duration::from_secs(3);
++        assert_eq!(m.step(now).fade, FADED);
++        assert_eq!(run(&mut m, &mut now, 700, NOTHING).fade, WHOLE);
++    }
++
++    #[test]
++    fn without_answers_it_shows() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        m.step(now);
++        for _ in 0..300 {
++            now += FRAME;
++            m.step(now);
++        }
++        assert_eq!(m.way().fade, WHOLE);
++    }
++
++    #[test]
++    fn the_piece_of_the_plane_over_the_gauge() {
++        // The gauge of 300 x 350 in the corner of a 1440p output, on the title's 4K plane.
++        assert_eq!(piece([3840, 2160], [2560, 1440], [2216, 1050, 300, 350]), Some([3324, 1575, 3774, 2100]));
++        assert_eq!(piece([3840, 2160], [2560, 1440], [2500, 1400, 300, 350]), Some([3750, 2100, 3840, 2160]));
++        assert_eq!(piece([3840, 2160], [2560, 1440], [2560, 0, 10, 10]), None);
++    }
++
++    #[test]
++    fn only_what_is_drawn_counts() {
++        let (w, h, pitch) = (90u32, 60u32, 512usize);
++        let mut bytes = vec![0u8; pitch * h as usize];
++        assert_eq!(seen(&bytes, [w, h], pitch, DXGI_FORMAT_R8G8B8A8_UNORM), NOTHING);
++        // Bytes past a row's texels are not the plane's.
++        for row in bytes.chunks_exact_mut(pitch) {
++            row[w as usize * 4..].fill(255);
++        }
++        assert_eq!(seen(&bytes, [w, h], pitch, DXGI_FORMAT_R8G8B8A8_UNORM), NOTHING);
++        for row in bytes.chunks_exact_mut(pitch).skip(6).take(30) {
++            for texel in row[..60 * 4].chunks_exact_mut(4) {
++                texel[3] = 200;
++            }
++        }
++        let half = seen(&bytes, [w, h], pitch, DXGI_FORMAT_R8G8B8A8_UNORM);
++        assert_eq!(half, Seen { texels: 10 * 20, left: 0.5 });
++        assert!(seen(&bytes, [w, h], pitch, DXGI_FORMAT_R10G10B10A2_UNORM).texels >= ENOUGH);
++    }
++}
+\ No newline at end of file
 diff --git a/crates/larp-gpu/src/overlay/gauge.rs b/crates/larp-gpu/src/overlay/gauge.rs
 new file mode 100644
-index 0000000..75b8899
+index 0000000..75113a2
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/gauge.rs
-@@ -0,0 +1,1286 @@
+@@ -0,0 +1,1352 @@
 +//! Evail's speedometer, second version (2026-12-14; styled like the map, only in vehicles, a
 +//! different dial for each kind of vehicle, with the gear).
 +//!
@@ -1332,6 +2390,11 @@ index 0000000..75b8899
 +    pub width: u32,
 +    pub height: u32,
 +    pub pixels: Vec<[u8; 4]>,
++    /// What the picture lies on, a texel for each of `pixels`: the map's glass (how much of it),
++    /// how much of that is the map's land and not its roads, its light frame, and how much of the
++    /// picture's own colour is ink (light on the map's night colours, dark on its day's). The
++    /// glass is made when the picture is drawn over the frame (`super::blend`).
++    pub glass: Vec<[u8; 4]>,
 +}
 +
 +type Col = [f32; 3];
@@ -1344,7 +2407,7 @@ index 0000000..75b8899
 +// like the map): dark smoked glass, light ink on it; keycaps and badges stay light with dark ink.
 +const PAPER: Col = rgb(255, 255, 255);
 +const INK: Col = rgb(240, 243, 248);
-+const INK_SOFT: Col = rgb(172, 180, 196);
++const INK_SOFT: Col = rgb(214, 219, 228);
 +/// Ink on the light things (keycaps, badges, the needle's pin).
 +const DARK: Col = rgb(26, 30, 40);
 +const RED: Col = rgb(232, 64, 76);
@@ -1391,6 +2454,8 @@ index 0000000..75b8899
 +struct Layer {
 +    w: i32,
 +    h: i32,
++    /// [`Rgba::glass`], 0 to 1.
++    glass: Vec<[f32; 4]>,
 +    px: Vec<[f32; 4]>,
 +}
 +
@@ -1400,7 +2465,7 @@ index 0000000..75b8899
 +
 +impl Layer {
 +    fn new(w: u32, h: u32) -> Layer {
-+        Layer { w: w as i32, h: h as i32, px: vec![[0.0; 4]; (w * h) as usize] }
++        Layer { w: w as i32, h: h as i32, px: vec![[0.0; 4]; (w * h) as usize], glass: vec![[0.0; 4]; (w * h) as usize] }
 +    }
 +
 +    fn put(&mut self, x: i32, y: i32, c: Col, a: f32) {
@@ -1413,6 +2478,47 @@ index 0000000..75b8899
 +            p[i] = c[i] * a + p[i] * (1.0 - a);
 +        }
 +        p[3] = a + p[3] * (1.0 - a);
++        let ink = f32::from(u8::from(c == INK || c == INK_SOFT));
++        let g = &mut self.glass[(y * self.w + x) as usize];
++        g[3] = ink * a + g[3] * (1.0 - a);
++    }
++
++    /// The map's glass over `r`: its roads' colour, or its land's (`land`), in its light frame.
++    fn plate(&mut self, r: (f32, f32, f32, f32), k: f32, land: f32) {
++        let (x0, y0, x1, y1) = r;
++        let radius = (MAP_CORNER * k).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0);
++        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
++        let (hx, hy) = ((x1 - x0) / 2.0 - radius, (y1 - y0) / 2.0 - radius);
++        for y in 0..self.h {
++            for x in 0..self.w {
++                let (qx, qy) = ((x as f32 + 0.5 - cx).abs() - hx, (y as f32 + 0.5 - cy).abs() - hy);
++                let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
++                let c = cover(out);
++                if c > 0.0 {
++                    let ink = self.glass[(y * self.w + x) as usize][3];
++                    self.glass[(y * self.w + x) as usize] = [c, land, cover(-out - MAP_FRAME * k), ink];
++                }
++            }
++        }
++    }
++
++    /// Makes the glass of a ring round `(cx, cy)` the map's land (1) or its roads (0).
++    fn ring(&mut self, (cx, cy): (f32, f32), r: f32, thick: f32, from: f32, span: f32, land: f32) {
++        let o = r + thick;
++        for y in ((cy - o) as i32).max(0)..((cy + o) as i32 + 1).min(self.h) {
++            for x in ((cx - o) as i32).max(0)..((cx + o) as i32 + 1).min(self.w) {
++                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
++                let len = (dx * dx + dy * dy).sqrt();
++                let rel = (dy.atan2(dx).to_degrees() - from).rem_euclid(360.0);
++                let per_deg = len * PI / 180.0;
++                let along = if rel <= span { 1.0 } else { cover((rel - span).min(360.0 - rel) * per_deg) };
++                let c = cover((len - r).abs() - thick / 2.0) * along;
++                if c > 0.0 {
++                    let g = &mut self.glass[(y * self.w + x) as usize];
++                    g[1] = land * c + g[1] * (1.0 - c);
++                }
++            }
++        }
 +    }
 +
 +    /// The pixels from (x0, y0) to (x1, y1), one margin wider, with their centres.
@@ -1529,6 +2635,15 @@ index 0000000..75b8899
 +        });
 +    }
 +
++    fn glass8(&self) -> Vec<[u8; 4]> {
++        let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
++        self.px.iter().zip(&self.glass).map(|(p, g)| [u(g[0]), u(g[1]), u(g[2]), if p[3] > 0.0 { u(g[3] / p[3]) } else { 0 }]).collect()
++    }
++
++    fn picture(&self) -> Rgba {
++        Rgba { width: self.w as u32, height: self.h as u32, pixels: self.rgba8(), glass: self.glass8() }
++    }
++
 +    fn rgba8(&self) -> Vec<[u8; 4]> {
 +        self.px
 +            .iter()
@@ -1569,11 +2684,16 @@ index 0000000..75b8899
 +        self.cv.fill_rect(bx0 as u32, by0 as u32, bx1 as u32, by1 as u32, (0, 0, 0));
 +        self.cv.text_plain(left, top, s, face);
 +        let px = self.cv.bgra();
++        let at = |x: i32, y: i32| f32::from(px[((y * w + x) * 4 + 1) as usize]) / 255.0;
++        // Light text on the glass turns dark on the day's, as the game's own does.
++        let ink = c[0] + c[1] + c[2] > 1.2;
 +        for y in by0..by1 {
 +            for x in bx0..bx1 {
-+                let cv = f32::from(px[((y * w + x) * 4 + 1) as usize]) / 255.0;
++                let cv = at(x, y);
 +                if cv > 0.0 {
++                    let g = l.glass[(y * l.w + x) as usize][3];
 +                    l.put(x, y, c, cv * a);
++                    l.glass[(y * l.w + x) as usize][3] = f32::from(u8::from(ink)) * cv * a + g * (1.0 - cv * a);
 +                }
 +            }
 +        }
@@ -1597,7 +2717,7 @@ index 0000000..75b8899
 +    let k = (out_h as f32 / 1440.0).clamp(0.5, 3.0);
 +    let gauge = draw_gauge(g, k)?;
 +    if g.keys.is_empty() {
-+        return Some(Rgba { width: gauge.w as u32, height: gauge.h as u32, pixels: gauge.rgba8() });
++        return Some(gauge.picture());
 +    }
 +    let panel = key_panel(&g.keys, gauge.w as u32, k)?;
 +    let gap = (PANEL_GAP * k).round() as i32;
@@ -1605,7 +2725,9 @@ index 0000000..75b8899
 +    let at = ((panel.h + gap) * gauge.w) as usize;
 +    out.px[..panel.px.len()].copy_from_slice(&panel.px);
 +    out.px[at..at + gauge.px.len()].copy_from_slice(&gauge.px);
-+    Some(Rgba { width: out.w as u32, height: out.h as u32, pixels: out.rgba8() })
++    out.glass[..panel.px.len()].copy_from_slice(&panel.glass);
++    out.glass[at..at + gauge.px.len()].copy_from_slice(&gauge.glass);
++    Some(out.picture())
 +}
 +
 +/// The key panel for `keys`, `w` wide: drawn once and kept while the keys and size stay (the gauge
@@ -1686,8 +2808,8 @@ index 0000000..75b8899
 +    cv.clear((0, 0, 0));
 +    let mut pen = Pen { cv };
 +    let hf = h as f32;
-+    let plate = (0.5, 0.5, wf - 0.5, hf - 0.5);
-+    glass(&mut l, plate, 16.0 * k, k);
++    let plate = (0.0, 0.0, wf, hf);
++    l.plate(plate, k, 0.0);
 +    for (r, row) in rows.iter().enumerate() {
 +        let mid = pad_y + row_h * r as f32 + row_h / 2.0;
 +        let total: f32 = row.iter().map(|&i| cell_w(&caps[i])).sum::<f32>() + gap * row.len().saturating_sub(1) as f32;
@@ -1896,9 +3018,9 @@ index 0000000..75b8899
 +    let mut pen = Pen { cv };
 +    let (wf, hf) = (w as f32, h as f32);
 +
-+    // The plate: the minimap's smoked glass and its faint light frame.
-+    let plate = (0.5, 0.5, wf - 0.5, hf - 0.5);
-+    glass(&mut l, plate, 18.0 * k, k);
++    // The plate: the minimap's glass and its light frame.
++    let plate = (0.0, 0.0, wf, hf);
++    l.plate(plate, k, 0.0);
 +
 +    // The header: the vehicle's name on the left, its kind on the right.
 +    let tag_face = Face::ui(12.0 * k, true);
@@ -2021,12 +3143,9 @@ index 0000000..75b8899
 +    l.round_rect(r, 8.0 * k, Some(1.8 * k), |_| (DARK, 0.9));
 +}
 +
-+/// The minimap's smoked glass over `r`: dark, half see-through, a faint light frame.
-+fn glass(l: &mut Layer, r: (f32, f32, f32, f32), radius: f32, k: f32) {
-+    l.round_rect(r, radius, None, |t| (mix(rgb(26, 30, 40), rgb(14, 17, 24), t), 0.5 + 0.08 * t));
-+    l.round_rect(r, radius, Some(1.5 * k), |_| (PAPER, 0.2));
-+}
-+
++/// The map's corners and the width of its frame at 1440p (measured 2026-12-16).
++const MAP_CORNER: f32 = 21.3;
++const MAP_FRAME: f32 = 2.0;
 +fn gear_box(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, at: (f32, f32), size: (f32, f32), b: Col) {
 +    let (text, reverse) = gear_text(g);
 +    badge(l, at, size, k, if reverse { RED } else { b });
@@ -2044,7 +3163,7 @@ index 0000000..75b8899
 +    const FROM: f32 = 135.0;
 +    const SPAN: f32 = 270.0;
 +    // The track and the fill along it.
-+    l.arc((cx, cy), r, thick, FROM, SPAN, 0.14, |_| INK);
++    l.ring((cx, cy), r, thick, FROM, SPAN, 1.0);
 +    l.arc((cx, cy), r, thick, FROM, SPAN * frac, 1.0, |t| mix(a, b, t * frac));
 +    // Marks: every step, a short one halfway; passed ones in the fill's colour.
 +    let marks = (max / step).round() as i32;
@@ -2246,7 +3365,7 @@ index 0000000..75b8899
 +    cv.clear((0, 0, 0));
 +    let mut pen = Pen { cv };
 +    let p = |v: f32| v * k;
-+    glass(&mut l, (0.5, 0.5, wf - 0.5, h as f32 - 0.5), 18.0 * k, k);
++    l.plate((0.0, 0.0, wf, h as f32), k, 0.0);
 +
 +    // The header, as the gauge's: the title on the left, the name on the right in the accent.
 +    let tag_w = pen.text(&mut l, &m.brand, Face::ui(12.0 * k, true), wf - p(15.0), p(18.0), 1.0, deep(MENU_A), 1.0);
@@ -2381,7 +3500,7 @@ index 0000000..75b8899
 +        x += cw + p(5.0);
 +        x += pen.text(&mut l, what, word_face, x, mid, 0.0, INK_SOFT, 1.0) + p(12.0);
 +    }
-+    Some(Rgba { width: w, height: h, pixels: l.rgba8() })
++    Some(l.picture())
 +}
 +#[cfg(test)]
 +mod tests {
@@ -2397,8 +3516,11 @@ index 0000000..75b8899
 +            let g = Gauge { kind, ..car() };
 +            let p = render(&g, 1440).expect("drawn");
 +            assert_eq!(p.pixels.len(), (p.width * p.height) as usize);
-+            assert!(p.pixels.iter().any(|px| px[3] > 200), "kind {kind} has a plate");
-+            assert!(p.pixels.iter().any(|px| px[3] == 0), "kind {kind} has see-through corners");
++            assert_eq!(p.glass.len(), p.pixels.len());
++            let at = |x: u32, y: u32| p.glass[(y * p.width + x) as usize];
++            assert_eq!(at(0, 0)[0], 0, "kind {kind}: nothing in its corner");
++            assert_eq!((at(p.width / 2, 0)[0], at(p.width / 2, 0)[2]), (255, 255), "kind {kind}: the frame along its edge");
++            assert_eq!((at(p.width / 2, 6)[0], at(p.width / 2, 6)[2]), (255, 0), "kind {kind}: glass inside it");
 +        }
 +    }
 +
@@ -2474,6 +3596,7 @@ index 0000000..75b8899
 +                bytes.extend_from_slice(px);
 +            }
 +            std::fs::write(std::path::Path::new(&dir).join(format!("{file}.rgba")), bytes).expect("written");
++            std::fs::write(std::path::Path::new(&dir).join(format!("{file}.glass")), p.glass.as_flattened()).expect("written");
 +        }
 +    }
 +
@@ -2525,6 +3648,7 @@ index 0000000..75b8899
 +                bytes.extend_from_slice(px);
 +            }
 +            std::fs::write(std::path::Path::new(&dir).join(format!("{file}.rgba")), bytes).expect("written");
++            std::fs::write(std::path::Path::new(&dir).join(format!("{file}.glass")), p.glass.as_flattened()).expect("written");
 +        }
 +    }
 +
@@ -2917,7 +4041,7 @@ index 528c71e..2b5af37 100644
  mod host;
  pub mod modules;
 diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
-index 21ae8a8..5a14f49 100644
+index ed7755d..2393c27 100644
 --- a/crates/larp-hle/src/modules/gameinput.rs
 +++ b/crates/larp-hle/src/modules/gameinput.rs
 @@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -2937,7 +4061,7 @@ index 21ae8a8..5a14f49 100644
  pub(crate) use feedback::set_feedback_strength;
  use feedback::{Feedback, Motors};
  pub(crate) use mnk::aim_settings;
-@@ -599,10 +602,13 @@ fn menu_input(
+@@ -702,10 +705,13 @@ fn menu_input(
          pad.buttons &= !(VIEW | MENU);
      }
      mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
@@ -2953,22 +4077,22 @@ index 21ae8a8..5a14f49 100644
      if taken {
          (PadState::default(), Vec::new())
      } else {
-@@ -1786,7 +1792,8 @@ impl Hub {
+@@ -1889,7 +1895,8 @@ impl Hub {
              Default::default()
          };
          let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
--        let (pad, keys) = menu_input(host_pad, perf_key(keys), back, chord);
+-        let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
 +        // Evail (F4) after the F10 menu; while its menu is open it owns the input too.
-+        let (pad, keys) = evail::input(menu_input(host_pad, perf_key(keys), back, chord));
++        let (pad, keys) = evail::input(hotkeys_and_menu(host_pad, keys, back, chord));
          let events = self.state().poll(&self.devices, pad, keys);
          stats::polled();
          self.deliver(events);
 diff --git a/crates/larp-hle/src/modules/gameinput/evail.rs b/crates/larp-hle/src/modules/gameinput/evail.rs
 new file mode 100644
-index 0000000..e0d8214
+index 0000000..225dd90
 --- /dev/null
 +++ b/crates/larp-hle/src/modules/gameinput/evail.rs
-@@ -0,0 +1,1223 @@
+@@ -0,0 +1,1230 @@
 +//! Evail, the mod menu (added 2026-12-06; into vodka v0.6.3 on 2026-12-12, from the
 +//! Grimmzy 2.0 port, which also reads bindings.ini): the Z-ROX 0.2.7 trainer (GPL-3.0-or-later,
 +//! as larp), its menu drawn by larp in Darner's look at the left of the picture.
@@ -3056,6 +4180,11 @@ index 0000000..e0d8214
 +/// Evail Speedometer's place and size (zrox `speedo::layout`, 2026-12-15): the place in the low
 +/// byte, the size in percent in the next; 0 (a trainer without them) the defaults.
 +const LAYOUT: usize = 1728;
++/// The game's clock (zrox `runtime::clock_word`, 2026-12-16): the minutes since its midnight and
++/// one, 0 from a trainer that does not say.
++const CLOCK: usize = 1732;
++/// When the title's map has its day colours, in minutes since midnight (seen in the game).
++const MAP_DAY: std::ops::Range<u32> = 7 * 60 + 15..19 * 60 + 30;
 +/// d-pad left held this long: the game's vehicle menu is open (a tap changes the station).
 +const VEHICLE_MENU_HOLD: Duration = Duration::from_millis(250);
 +/// The speedometer's count stood still this long: hidden (a load, the pause menu).
@@ -3739,6 +4868,7 @@ index 0000000..e0d8214
 +    s.held = held.clone();
 +    let shift = held.iter().any(|vk| matches!(vk, 0x10 | 0xA0 | 0xA1));
 +    larp_gpu::overlay::set_gauge_layout(word(LAYOUT).load(Ordering::Acquire));
++    larp_gpu::overlay::set_gauge_day(word(CLOCK).load(Ordering::Acquire).checked_sub(1).is_some_and(|m| MAP_DAY.contains(&m)));
 +
 +    // The pad's F4: its d-pad down is not the menu's Down, and the title gets neither button
 +    // until they are let go.
@@ -3829,8 +4959,9 @@ index 0000000..e0d8214
 +}
 +
 +/// Evail's speedometer: the trainer's reading while it writes one, drawn in the lower right
-+/// corner when what it shows changes; hidden while the game's own vehicle menu is held open (its
-+/// card sits in the same corner).
++/// corner when what it shows changes. It fades by itself for what the game shows there
++/// (`larp_gpu::overlay::gauge_steps_aside`); where it cannot see that (a 4K output), it is hidden
++/// while the game's own vehicle menu is held open (its card sits in the same corner).
 +fn speedometer(s: &mut State, now: Instant) {
 +    let beat = word(SPEED_BEAT).load(Ordering::Acquire);
 +    if beat != s.speed_beat {
@@ -3851,7 +4982,7 @@ index 0000000..e0d8214
 +    // The game's vehicle menu opens on a held d-pad left: Left here, the pad's too (PAD_KEYS).
 +    let menu_key = s.held.contains(&0x25);
 +    s.menu_held = if menu_key { s.menu_held.or(Some(now)) } else { None };
-+    let in_menu = s.menu_held.is_some_and(|t| now.duration_since(t) >= VEHICLE_MENU_HOLD);
++    let in_menu = s.menu_held.is_some_and(|t| now.duration_since(t) >= VEHICLE_MENU_HOLD) && !larp_gpu::overlay::gauge_steps_aside();
 +    let fresh = s.speed_at.is_some_and(|t| now.duration_since(t) < SPEED_STALE);
 +    let shown = if fresh && !in_menu { s.speed_read.clone() } else { None };
 +    if shown != s.speed_shown {
@@ -4193,7 +5324,7 @@ index 0000000..e0d8214
 +    }
 +}
 diff --git a/crates/larp-hle/src/modules/gameinput/mnk.rs b/crates/larp-hle/src/modules/gameinput/mnk.rs
-index 8fb7f5c..b6def2f 100644
+index 8216c3f..b074225 100644
 --- a/crates/larp-hle/src/modules/gameinput/mnk.rs
 +++ b/crates/larp-hle/src/modules/gameinput/mnk.rs
 @@ -1488,6 +1488,22 @@ pub fn enabled() -> bool {
