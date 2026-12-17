@@ -1,7 +1,8 @@
 //! The speedometer's reading. As often as the game lets it: what the player sits in (its kind from
 //! the vehicle roster, vehicle_kinds.rs, its name from the game, its top speed from
 //! GET_VEHICLE_ESTIMATED_MAX_SPEED) and what it does (speed, gear and revs, height above the
-//! ground, climb, heading, reversing), for the host to draw a gauge of that kind. On foot: hidden.
+//! ground, climb, heading, reversing), for the host to draw a gauge of that kind. On foot and in
+//! cutscenes: hidden.
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -37,6 +38,8 @@ pub struct State {
     hovering_ms: u32,
     /// When the last reading was taken (ms; the timer runs as often as the game lets it).
     last_ms: u64,
+    /// A cutscene played at the last reading.
+    cutscene: bool,
 }
 
 impl State {
@@ -97,7 +100,12 @@ pub fn step(g: &Game<'_>, s: &mut State, on: bool, keys: bool, mph: bool) -> zro
     let now = g.now_ms();
     let dt = if s.last_ms == 0 { 100 } else { now.saturating_sub(s.last_ms).min(1000) as u32 };
     s.last_ms = now;
-    let me = if on { g.player().ok() } else { None };
+    let cutscene = g.cutscene_showing();
+    if cutscene != s.cutscene {
+        s.cutscene = cutscene;
+        zrox::log!("speedometer: {}", if cutscene { "a cutscene plays, hidden" } else { "the cutscene is over" });
+    }
+    let me = if on && !cutscene { g.player().ok() } else { None };
     let vehicle = me.as_ref().and_then(|me| me.vehicle().ok().flatten());
     let Some(v) = vehicle else {
         speedo::show(None);

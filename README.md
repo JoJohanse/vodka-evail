@@ -4,7 +4,7 @@
 
 **Evail Speedometer** gives vehicles in GTA VI on PC a speedometer for each kind of vehicle, a
 key panel for their functions and a small settings menu of its own (F4). It is built into
-[vodka](https://github.com/skuza-oss/vodka) v0.7.6.
+[vodka](https://github.com/skuza-oss/vodka) v0.7.7.
 
 It is not a mod menu: no spawning and no cheats, only the speedometer and the vehicle's own functions.
 
@@ -30,6 +30,7 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
   away until that is gone.
 - **Readable in races**: while a race shows its lap, place and time in the lower right corner, the
   speedometer stands whole right above them, and goes back down after the race.
+- **Hidden in cutscenes**, with the key panel, and back when the cutscene is over.
 - **km/h or mph**.
 - **Where and how big**: lower right (the default), lower middle or right middle, at 80, 100, 125
   or 150 %. It scales with the screen height, so it fits 1080p, 1440p, 4K and ultrawide alike.
@@ -44,6 +45,7 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
   - Position: lower right, lower middle or right middle
   - Size: small, normal, large or extra large
   - The seven vehicle functions: Enter switches one, **Tab** gives it your own key
+  - Your choices are kept for the next time you start the game, in `mods\evail-speedometer\store.txt` next to `game_scarlett_master.exe`
 - **Your own keys**: go to a function's row, press **Tab**, then the key. The keys are kept in
   `evail-keys.ini`, next to vodka's `bindings.ini`.
   - On the first start, the functions get the keys **1 to 7**, but only the ones your
@@ -54,33 +56,33 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
 
 ## Before you start
 
-- This works only in **vodka v0.7.6** with the `vodka.exe` from this repository (the download or your own build). The patch in `vodka/` changes vodka's own code to load the speedometer and draw it, so it does not work in other ports or other vodka versions as it is.
+- This works only in **vodka v0.7.7** with the `vodka.exe` from this repository (the download or your own build). The patch in `vodka/` changes vodka's own code to load the speedometer and draw it, so it does not work in other ports or other vodka versions as it is.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository. `evail.bin` is made on your PC from your own `game_scarlett_master.exe` and holds a few bytes of it, so don't share it.
 
 ## Download (no building)
 
-1. Install vodka v0.7.6 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
+1. Install vodka v0.7.7 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
 2. Download the zip from this repository's [Releases](https://github.com/evaildev/vodka-evail/releases) and unzip it.
 3. Drag your own `game_scarlett_master.exe` onto `make-evail-bin.cmd`. It makes `evail.bin` next to it.
 4. In your vodka folder, rename `vodka.exe` to `vodka.exe.original`. Then copy `vodka.exe` and `evail.bin` from the unzipped folder into it.
 5. Start vodka as usual and get in a vehicle. **F4** opens the menu (on a controller: right stick held in + d-pad down).
 
-The download has no game files and no `evail.bin`: `evail-pack.exe` makes it on your PC from your own game file. Its `vodka.exe` is vodka v0.7.6 built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
+The download has no game files and no `evail.bin`: `evail-pack.exe` makes it on your PC from your own game file. Its `vodka.exe` is vodka v0.7.7 built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
 
 ## Build it yourself
 
-1. Install vodka v0.7.6 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
+1. Install vodka v0.7.7 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
 2. Install [Git](https://git-scm.com), [Rust](https://rustup.rs) and the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (the C++ workload).
 3. In PowerShell, in this folder:
    ```powershell
    .\build.ps1 -Game "D:\path\to\game_scarlett_master.exe"
    ```
-   It clones vodka v0.7.6, applies the patch, builds `vodka.exe`, builds the speedometer and makes `evail.bin`. It takes 10 to 30 minutes and about 15 GB of free space.
+   It clones vodka v0.7.7, applies the patch, builds `vodka.exe`, builds the speedometer and makes `evail.bin`. It takes 10 to 30 minutes and about 15 GB of free space.
 4. Copy `out\vodka.exe` and `out\evail.bin` next to the `vodka.exe` of your vodka install. Keep a copy of the original `vodka.exe`.
 5. Start vodka as usual and get in a vehicle. **F4** opens the menu (on a controller: right stick held in + d-pad down).
 
-Updating from v1.2.0? Only `vodka.exe` has to be replaced. From v1.1.0, replace both files: the new `vodka.exe` needs the new `evail.bin` for the day and night colours.
+Updating from an older version? Replace both files: `vodka.exe` and `evail.bin` (make a new one).
 
 To remove it, put the original `vodka.exe` back and delete `evail.bin`. To start once without it, set `LARP_EVAIL=0`.
 

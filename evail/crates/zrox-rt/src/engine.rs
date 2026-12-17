@@ -2407,6 +2407,13 @@ pub fn is_cutscene(s: &AnimSceneInfo) -> bool {
     s.def_flags & (a::DEF_CUTSCENE | a::DEF_SKIPPABLE) != 0 && (a::STATE_STARTING..=a::STATE_PLAYING).contains(&s.state)
 }
 
+/// Whether a scene counts for the game's own "is a cutscene running" query: its definition is a
+/// cutscene's and it is running (states 6 to 9).
+pub fn is_cutscene_by_definition(s: &AnimSceneInfo) -> bool {
+    use g::anim_scene as a;
+    s.def_flags & a::DEF_CUTSCENE != 0 && (a::STATE_STARTING..=a::STATE_PLAYING + 1).contains(&s.state)
+}
+
 /// The render state of each cutscene camera director (`None` if it doesn't exist), see
 /// [`g::camera_director`].
 pub fn cutscene_camera_states() -> [Option<(u32, bool)>; 3] {

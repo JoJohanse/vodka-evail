@@ -117,7 +117,7 @@ fn send_layout() {
 fn rows() -> Vec<Row> {
     let mut rows = alloc::vec![
         Row::toggle("Speedometer", SPEEDO_ON.load(Relaxed))
-            .description("A gauge made for what you drive: cars by class, motorcycles, bicycles, boats, jet skis, helicopters and planes. Hidden on foot."),
+            .description("A gauge made for what you drive: cars by class, motorcycles, bicycles, boats, jet skis, helicopters and planes. Hidden on foot and in cutscenes."),
         Row::toggle("Key panel", KEYS_ON.load(Relaxed))
             .description("Your keys for the vehicle's functions above the speedometer, each lit while it is on."),
         Row::action("Units")

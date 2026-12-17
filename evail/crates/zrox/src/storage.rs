@@ -122,22 +122,28 @@ fn read(_: &str, _: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// Writes a file in the mod's folder, creating the folder (and sub-folders) first.
+/// The folders that must exist to write `rel` in the mod's folder, outermost first: Windows makes
+/// a folder only inside one that exists, and a game that never had a mod has no `mods` folder.
+fn folders(package: &str, rel: &str) -> Vec<String> {
+    let mut sub = String::from("mods");
+    let mut out = alloc::vec![sub.clone()];
+    let inner = rel.rsplit_once('\\').map(|(f, _)| f.split('\\')).into_iter().flatten();
+    for f in core::iter::once(package).chain(inner) {
+        sub.push('\\');
+        sub.push_str(f);
+        out.push(sub.clone());
+    }
+    out
+}
+
+/// Writes a file in the mod's folder, creating the folder (and the ones around and in it) first.
 #[cfg(not(test))]
 fn write(package: &str, rel: &str, data: &[u8]) -> Result<()> {
     use zrox_rt::sys;
     let dir = sys::exe_dir();
-    let mut sub = alloc::format!("mods\\{package}");
-    if !sys::create_dir(&sys::WidePath::join(&[&dir], &sub)) {
-        return Err(Error::Io("can't create the mod's folder"));
-    }
-    if let Some((folders, _)) = rel.rsplit_once('\\') {
-        for f in folders.split('\\') {
-            sub.push('\\');
-            sub.push_str(f);
-            if !sys::create_dir(&sys::WidePath::join(&[&dir], &sub)) {
-                return Err(Error::Io("can't create a folder in the mod's folder"));
-            }
+    for f in folders(package, rel) {
+        if !sys::create_dir(&sys::WidePath::join(&[&dir], &f)) {
+            return Err(Error::Io("can't create the mod's folder"));
         }
     }
     if sys::write_file_atomic(&full_path(package, rel), data) {
@@ -549,6 +555,12 @@ impl<'r> Game<'r> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mods_folder_is_made_first() {
+        assert_eq!(folders("my-mod", "store.txt"), ["mods", "mods\\my-mod"]);
+        assert_eq!(folders("my-mod", "a\\b\\c.bin"), ["mods", "mods\\my-mod", "mods\\my-mod\\a", "mods\\my-mod\\a\\b"]);
+    }
 
     #[test]
     fn paths_stay_in_the_folder() {

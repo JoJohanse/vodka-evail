@@ -36,13 +36,13 @@ The speedometer version written into the download's name and text.
 .\build.ps1 -Game "D:\GTA VI\game_scarlett_master.exe"
 
 .EXAMPLE
-.\build.ps1 -Release -Version v1.2.1
+.\build.ps1 -Release -Version v1.2.2
 #>
 param(
     [string]$Game,
-    [string]$VodkaTag = 'v0.7.6',
+    [string]$VodkaTag = 'v0.7.7',
     [switch]$Release,
-    [string]$Version = 'v1.2.1'
+    [string]$Version = 'v1.2.2'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot

@@ -22,6 +22,13 @@ impl Game<'_> {
         engine::cutscene_camera_active() || engine::anim_scenes().iter().any(engine::is_cutscene)
     }
 
+    /// Whether the player is watching a cutscene: a cutscene camera shows the picture, or the
+    /// game's own "is a cutscene running" query would say so. Narrower than
+    /// [`Game::cutscene_active`], which also counts any scene that can be skipped.
+    pub fn cutscene_showing(&self) -> bool {
+        engine::cutscene_camera_active() || engine::anim_scenes().iter().any(engine::is_cutscene_by_definition)
+    }
+
     /// The cutscenes playing now (usually none or one).
     pub fn cutscenes(&self) -> alloc::vec::Vec<Cutscene> {
         engine::anim_scenes()
