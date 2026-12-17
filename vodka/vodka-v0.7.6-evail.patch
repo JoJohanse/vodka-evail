@@ -128,7 +128,7 @@ index e13ecb6..460edc5 100644
                  crate::capture::save_read_back(frame, &buffer, &footprint);
              }
 diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
-index 4039115..2d95bb8 100644
+index 4039115..9941de5 100644
 --- a/crates/larp-gpu/src/overlay.rs
 +++ b/crates/larp-gpu/src/overlay.rs
 @@ -17,9 +17,16 @@
@@ -188,7 +188,7 @@ index 4039115..2d95bb8 100644
  /// Whether any panel shows: the one thing the present reads while none does.
  static SHOWN: AtomicBool = AtomicBool::new(false);
  /// Held while a place's flag and [`SHOWN`] change together, so that one
-@@ -192,6 +219,249 @@ pub(crate) fn hide_top() {
+@@ -192,6 +219,268 @@ pub(crate) fn hide_top() {
      take_away(Place::Top);
  }
  
@@ -250,8 +250,24 @@ index 4039115..2d95bb8 100644
 +    out: [u32; 2],
 +) {
 +    if let Some(rect) = gauge_rect(out) {
-+        clear::ask(host, list, plane, viewed, out, rect, std::time::Instant::now());
++        clear::ask(host, list, plane, viewed, out, rect, lift_room(rect[1], out[1], Layout::now()), std::time::Instant::now());
 +    }
++}
++
++/// How far up the speedometer standing at the line `y` can go on an output `height` tall, to stand
++/// above what a race shows ([`clear`]): only from the lower right corner, where that is.
++fn lift_room(y: u32, height: u32, l: Layout) -> u32 {
++    if l.spot != Spot::LowerRight {
++        return 0;
++    }
++    let k = height as f32 / 1440.0;
++    ((RACE_TALL * k).round() as u32).min(y.saturating_sub((EDGE_Y * k).round() as u32))
++}
++
++/// Whether Evail Speedometer's small menu shows, which stands right above the gauge's corner.
++fn gauge_menu_shown() -> bool {
++    SLOTS[Place::Side as usize].shown.load(Ordering::Acquire)
++        && LIST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(_, m)| m.look == MenuLook::Gauge)
 +}
 +
 +/// The map's palette the speedometer has: by day (1) or by night (0), on its way between them, and
@@ -388,6 +404,9 @@ index 4039115..2d95bb8 100644
 +/// The gauge's distance from the edges, as the minimap's from the lower left (at 1440p).
 +const EDGE_X: f32 = 42.7;
 +const EDGE_Y: f32 = 37.3;
++/// What a race shows in the corner, from the gauge's bottom line up, with room to spare (at 1440p;
++/// the lap, the place and the time are 254 tall).
++const RACE_TALL: f32 = 300.0;
 +/// Between the menu and the gauge when the menu goes beside it (at 1440p).
 +const MENU_GAP: f32 = 16.0;
 +
@@ -438,7 +457,7 @@ index 4039115..2d95bb8 100644
  /// Shows the advisor's `panel` under the top's from the next present on.
  pub(crate) fn show_alert(panel: Panel) {
      put(Place::Alert, panel);
-@@ -824,17 +1094,21 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
+@@ -824,17 +1113,21 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
      (*number != drawn).then(|| (*number, panel.clone()))
  }
  
@@ -462,7 +481,7 @@ index 4039115..2d95bb8 100644
  
      /// A place's drawn panel: an upload buffer laid out as a texture of the
      /// back buffer's format, for one output, and the number of the panel in
-@@ -899,6 +1173,8 @@ mod copy {
+@@ -899,6 +1192,8 @@ mod copy {
          buffer: ID3D12Resource,
          footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
          inset: u32,
@@ -471,7 +490,7 @@ index 4039115..2d95bb8 100644
      }
  
      /// Between the corner's panel and the output's edges, before scaling.
-@@ -1061,7 +1337,49 @@ mod copy {
+@@ -1061,7 +1356,49 @@ mod copy {
          };
          // SAFETY: the new mapped buffer holds pitch bytes for each row.
          unsafe { encode_with_white(picture, texel, data, pitch as usize, output.pq_white) };
@@ -522,7 +541,7 @@ index 4039115..2d95bb8 100644
      }
  
      pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
-@@ -1076,7 +1394,8 @@ mod copy {
+@@ -1076,7 +1413,8 @@ mod copy {
      /// the copy-destination state, `width` x `height` of `format`), drawing
      /// a panel first if it changed. Returns the buffers copied from, which
      /// the caller keeps until the list has run; `None` if nothing was
@@ -532,7 +551,7 @@ index 4039115..2d95bb8 100644
      pub(crate) fn record(
          host: &crate::host::Host,
          list: &ID3D12GraphicsCommandList,
-@@ -1084,6 +1403,7 @@ mod copy {
+@@ -1084,6 +1422,7 @@ mod copy {
          format: DXGI_FORMAT,
          width: u32,
          height: u32,
@@ -540,7 +559,7 @@ index 4039115..2d95bb8 100644
      ) -> Option<Vec<ID3D12Resource>> {
          let texel = texel(format)?;
          let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
-@@ -1099,6 +1419,7 @@ mod copy {
+@@ -1099,6 +1438,7 @@ mod copy {
              let visible = match place {
                  Place::Middle => menu,
                  Place::Alert => room.reserve_alert,
@@ -548,7 +567,7 @@ index 4039115..2d95bb8 100644
                  _ => shown(place),
              };
              if !visible {
-@@ -1111,7 +1432,7 @@ mod copy {
+@@ -1111,7 +1451,7 @@ mod copy {
              match place {
                  Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
                  Place::Top => room.top_bottom = y + h,
@@ -557,7 +576,7 @@ index 4039115..2d95bb8 100644
              }
              buffers.push(buffer);
          }
-@@ -1128,6 +1449,9 @@ mod copy {
+@@ -1128,6 +1468,9 @@ mod copy {
          place: Place,
          room: Room,
      ) -> Option<(ID3D12Resource, [u32; 4])> {
@@ -567,7 +586,7 @@ index 4039115..2d95bb8 100644
          let Output { width, height, .. } = output;
          if place == Place::Corner && perf::off_present() {
              let ready = perf::drawn(output)?;
-@@ -1147,6 +1471,110 @@ mod copy {
+@@ -1147,6 +1490,113 @@ mod copy {
          record_prepared(list, back, width, height, place, room, d.panel.as_ref()?)
      }
  
@@ -668,7 +687,10 @@ index 4039115..2d95bb8 100644
 +        let at = if place == Place::Side {
 +            gauge_menu_at((width, height), of, Layout::now())
 +        } else {
-+            speed_at((width, height), of, Layout::now())
++            // Above what a race shows, unless the small menu stands there.
++            let lift = if way.lift > 0.0 && !super::gauge_menu_shown() { (way.lift * height as f32).round() as u32 } else { 0 };
++            let (x, y) = speed_at((width, height), of, Layout::now());
++            (x, y.saturating_sub(lift))
 +        };
 +        let picture = super::blend::Painted { buffer: &panel.buffer, pitch: f.RowPitch, size: [f.Width, f.Height] };
 +        let how = super::blend::Drawn { fade: way.fade, all: way.all, day: super::day_now(std::time::Instant::now()) };
@@ -678,7 +700,7 @@ index 4039115..2d95bb8 100644
      /// Cache the generation even when it cannot fit. Changing output or
      /// available space refits the retained source without cloning it again.
      fn fit_panel(
-@@ -1175,6 +1603,8 @@ mod copy {
+@@ -1175,6 +1625,8 @@ mod copy {
                  let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
                  fit_alert(&d.source, output, room, dpi, client_height)
              }
@@ -687,7 +709,7 @@ index 4039115..2d95bb8 100644
          };
          // Moving an unchanged picture does not require another upload.
          if d.output != output || d.look != look {
-@@ -1197,7 +1627,7 @@ mod copy {
+@@ -1197,7 +1649,7 @@ mod copy {
          room: Room,
          panel: &Prepared,
      ) -> Option<(ID3D12Resource, [u32; 4])> {
@@ -696,7 +718,7 @@ index 4039115..2d95bb8 100644
          let inset = *inset;
          let f = footprint.Footprint;
          if f.Width + inset > width || f.Height + inset > height {
-@@ -1208,6 +1638,9 @@ mod copy {
+@@ -1208,6 +1660,9 @@ mod copy {
              Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
              Place::Top => ((width - f.Width) / 2, inset),
              Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
@@ -706,7 +728,7 @@ index 4039115..2d95bb8 100644
          };
          let from = D3D12_TEXTURE_COPY_LOCATION {
              // SAFETY: a borrowed pointer the location never releases.
-@@ -1252,7 +1685,7 @@ mod copy {
+@@ -1252,7 +1707,7 @@ mod copy {
              assert_eq!(panel_scale(), 100);
              for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                  ask_panel_scale(asked);
@@ -715,7 +737,7 @@ index 4039115..2d95bb8 100644
                  assert_eq!(corner.panel_percent, Some(kept));
                  assert_eq!(corner == original[1], kept == 100);
                  assert_eq!(menu, original[0]);
-@@ -1483,6 +1916,139 @@ mod copy {
+@@ -1483,6 +1938,139 @@ mod copy {
      }
  }
  
@@ -1858,10 +1880,10 @@ index 0000000..65dbc30
 +}
 diff --git a/crates/larp-gpu/src/overlay/clear.rs b/crates/larp-gpu/src/overlay/clear.rs
 new file mode 100644
-index 0000000..e53a6f4
+index 0000000..46d6415
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/clear.rs
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,696 @@
 +//! Lets the game's own choices show where Evail's speedometer stands (2026-12-16): what the game
 +//! writes in the lower right corner, for what one holds in the hand, a car or a race, came up
 +//! behind the gauge.
@@ -1873,6 +1895,10 @@ index 0000000..e53a6f4
 +//! side, out of focus, as something one does not quite look at; a moment after it is gone the
 +//! gauge is whole again. Only what covers most of it (a car's card, a message on
 +//! the phone) makes it go altogether.
++//!
++//! In a race the lap, the place and the time stand there for minutes, and the speed is what one
++//! wants to see: the gauge goes up and stands whole above them. They are told from the choices by
++//! the place's solid plate, as wide as no keycap and taller than any line of text.
 +//!
 +//! With one plane (a 4K output) the title lays its interface over the picture itself: there is
 +//! nothing to look at, and the gauge stays as it is, on top.
@@ -1910,12 +1936,33 @@ index 0000000..e53a6f4
 +/// from there on whole.
 +const COVERED: [f32; 2] = [0.3, 0.6];
 +
++// A race's lap, place and time, in parts of the output's height (at 1440p: the place's plate is 205
++// wide and 86 tall, the lap's 22 above it, a line of choices 36 tall and 34 from the next).
++/// A row belongs to a plate if so much of it is drawn over without a gap (and its left end is not).
++const PLATE_WIDE: f32 = 0.1;
++/// So many such rows in a row make a plate.
++const PLATE_TALL: f32 = 0.035;
++/// What is this close above the plate belongs to it.
++const PLATE_NEAR: f32 = 0.02;
++/// So many texels read make a row count as drawn on.
++const ROW_SHOWS: u16 = 3;
++/// Between what the game shows and the gauge above it.
++const ABOVE: f32 = 12.0 / 1440.0;
++/// A lift that differs by less is the same.
++const SAME_LIFT: f32 = 0.004;
++/// How long the way up or down takes, in seconds, and how long less must be wanted before the gauge
++/// goes down (the lap blinks, a message comes between).
++const LIFT_TAKES: f32 = 0.45;
++const DOWN_AFTER: Duration = Duration::from_secs(2);
++
 +/// How the gauge is faded for this present: `fade` toward its right side (0 not, 1 as far as it
-+/// goes), `all` how much of it goes (0 the right side, 1 the whole gauge).
++/// goes), `all` how much of it goes (0 the right side, 1 the whole gauge), `lift` how far above its
++/// place it stands, in parts of the output's height.
 +#[derive(Clone, Copy, Debug, Default, PartialEq)]
 +pub(super) struct Way {
 +    pub fade: f32,
 +    pub all: f32,
++    pub lift: f32,
 +}
 +
 +impl Way {
@@ -1925,12 +1972,61 @@ index 0000000..e53a6f4
 +    }
 +}
 +
-+/// What a look found over the gauge's place: how many of the texels read, and the part of those
-+/// over the gauge's left third.
++/// A row of what a look found: how many of its texels are drawn on, how many of those in the
++/// gauge's left third, and whether a plate goes through it.
 +#[derive(Clone, Copy, Debug, PartialEq)]
++struct Row {
++    shows: u16,
++    left: u16,
++    plate: bool,
++}
++
++/// What a look found: the rows read, from the top; the gauge's own place is the lowest `home` of
++/// them, what is above it the room to go up. `third` texels of a row are in the left third, and
++/// `tall` rows are the output's height.
++#[derive(Clone, Debug, PartialEq)]
 +struct Seen {
-+    texels: usize,
-+    left: f32,
++    rows: Vec<Row>,
++    home: usize,
++    third: usize,
++    tall: f32,
++}
++
++impl Seen {
++    /// What is drawn where the gauge stands when lifted by `lift`: how many texels, and the part of
++    /// those in its left third.
++    fn over(&self, lift: f32) -> (usize, f32) {
++        let end = self.rows.len().saturating_sub((lift * self.tall).round() as usize).max(self.home);
++        let rows = &self.rows[end - self.home..end];
++        let left: usize = rows.iter().map(|r| usize::from(r.left)).sum();
++        (rows.iter().map(|r| usize::from(r.shows)).sum(), left as f32 / (self.third * self.home).max(1) as f32)
++    }
++
++    /// How far up the gauge has to go to stand above a race's lap, place and time; 0 without them.
++    fn race(&self) -> f32 {
++        let plate = (PLATE_TALL * self.tall) as usize;
++        let mut run = 0;
++        let Some(mut top) = (0..self.rows.len()).rev().find(|&i| {
++            run = if self.rows[i].plate { run + 1 } else { 0 };
++            run >= plate.max(1)
++        }) else {
++            return 0.0;
++        };
++        let near = (PLATE_NEAR * self.tall) as usize;
++        let mut gap = 0;
++        for i in (0..top).rev() {
++            if self.rows[i].shows >= ROW_SHOWS {
++                (top, gap) = (i, 0);
++            } else {
++                gap += 1;
++                if gap > near {
++                    break;
++                }
++            }
++        }
++        let room = (self.rows.len() - self.home) as f32 / self.tall;
++        ((self.rows.len() - top) as f32 / self.tall + ABOVE).min(room)
++    }
 +}
 +
 +fn smooth(t: f32) -> f32 {
@@ -1950,6 +2046,12 @@ index 0000000..e53a6f4
 +    /// Looks in a row that found something.
 +    found: u32,
 +    clear_since: Option<Instant>,
++    /// How far up it stands: from where to where it goes, and how much of the way is done.
++    lift: [f32; 2],
++    lifted: f32,
++    /// Looks in a row that wanted it further up, and since when they want it further down.
++    higher: u32,
++    lower_since: Option<Instant>,
 +    /// The last look's answer.
 +    heard: Option<Instant>,
 +    /// The last step, and the first since the gauge shows.
@@ -1959,19 +2061,60 @@ index 0000000..e53a6f4
 +
 +impl Motion {
 +    const fn new() -> Motion {
-+        Motion { out: 1.0, away: true, all: 0.0, all_to: 0.0, found: 0, clear_since: None, heard: None, at: None, since: None }
++        Motion {
++            out: 1.0,
++            away: true,
++            all: 0.0,
++            all_to: 0.0,
++            found: 0,
++            clear_since: None,
++            lift: [0.0; 2],
++            lifted: 1.0,
++            higher: 0,
++            lower_since: None,
++            heard: None,
++            at: None,
++            since: None,
++        }
 +    }
 +
-+    /// A look's answer: what the game draws over the gauge's place.
-+    fn hear(&mut self, seen: Seen, now: Instant) {
++    /// How far up it stands now.
++    fn lift_now(&self) -> f32 {
++        self.lift[0] + (self.lift[1] - self.lift[0]) * smooth(self.lifted)
++    }
++
++    /// A look's answer about how far up it is to stand.
++    fn hear_lift(&mut self, want: f32, first: bool, now: Instant) {
++        let to = self.lift[1];
++        if first {
++            (self.lift, self.lifted) = ([want; 2], 1.0);
++            return;
++        }
++        self.higher = if want > to + SAME_LIFT { self.higher + 1 } else { 0 };
++        if want < to - SAME_LIFT {
++            self.lower_since.get_or_insert(now);
++        } else {
++            self.lower_since = None;
++        }
++        if self.higher >= FOUND_LOOKS || self.lower_since.is_some_and(|at| now.duration_since(at) >= DOWN_AFTER) {
++            (self.lift, self.lifted) = ([self.lift_now(), want], 0.0);
++            (self.higher, self.lower_since) = (0, None);
++        }
++    }
++
++    /// A look's answer: what the game draws over the gauge's place and above it.
++    fn hear(&mut self, seen: &Seen, now: Instant) {
 +        let first = self.heard.is_none();
 +        self.heard = Some(now);
-+        if seen.texels >= ENOUGH {
++        self.hear_lift(seen.race(), first, now);
++        // Where it goes is what counts, not where it is on the way.
++        let (texels, left) = seen.over(self.lift[1]);
++        if texels >= ENOUGH {
 +            self.found += 1;
 +            self.clear_since = None;
 +            if self.found >= FOUND_LOOKS {
 +                self.away = true;
-+                self.all_to = smooth((seen.left - COVERED[0]) / (COVERED[1] - COVERED[0]));
++                self.all_to = smooth((left - COVERED[0]) / (COVERED[1] - COVERED[0]));
 +            }
 +            return;
 +        }
@@ -2000,12 +2143,13 @@ index 0000000..e53a6f4
 +            let by = dt / OUT_TAKES;
 +            self.all = if self.all_to > self.all { (self.all + by).min(self.all_to) } else { (self.all - by).max(self.all_to) };
 +        }
++        self.lifted = (self.lifted + dt / LIFT_TAKES).min(1.0);
 +        self.out = if away { (self.out + dt / OUT_TAKES).min(1.0) } else { (self.out - dt / IN_TAKES).max(0.0) };
 +        self.way()
 +    }
 +
 +    fn way(&self) -> Way {
-+        Way { fade: smooth(self.out), all: self.all }
++        Way { fade: smooth(self.out), all: self.all, lift: self.lift_now() }
 +    }
 +}
 +
@@ -2016,12 +2160,16 @@ index 0000000..e53a6f4
 +    let answer = LOOK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(Look::answer);
 +    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
 +    if let Some(seen) = answer {
-+        let was = motion.away;
-+        motion.hear(seen, now);
++        let (was, stood) = (motion.away, motion.lift[1]);
++        motion.hear(&seen, now);
++        if motion.lift[1] != stood {
++            tracing::info!(from = stood, to = motion.lift[1], "evail: the speedometer goes above what a race shows, or back down");
++        }
 +        if motion.away != was {
++            let (texels, left) = seen.over(motion.lift[1]);
 +            tracing::info!(
-+                texels = seen.texels,
-+                left = seen.left,
++                texels,
++                left,
 +                "evail: the speedometer {}",
 +                if motion.away { "fades for the game's choices" } else { "is whole again" }
 +            );
@@ -2046,6 +2194,9 @@ index 0000000..e53a6f4
 +    size: [u32; 2],
 +    pitch: u32,
 +    format: DXGI_FORMAT,
++    /// The piece's lowest texel rows that are the gauge's own place, and the plane's height.
++    home: u32,
++    tall: u32,
 +    asked: u32,
 +    /// The last number answered; another than `asked` while a look is under way.
 +    heard: u32,
@@ -2059,7 +2210,7 @@ index 0000000..e53a6f4
 +        u64::from(pitch) * u64::from(size[1])
 +    }
 +
-+    fn new(host: &crate::host::Host, size: [u32; 2], format: DXGI_FORMAT, now: Instant) -> Option<Look> {
++    fn new(host: &crate::host::Host, size: [u32; 2], format: DXGI_FORMAT, [home, tall]: [u32; 2], now: Instant) -> Option<Look> {
 +        let pitch = (size[0] * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
 +        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
 +        let desc = D3D12_RESOURCE_DESC {
@@ -2083,7 +2234,7 @@ index 0000000..e53a6f4
 +            crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
 +            buffer.Map(0, None, Some(&mut data)).ok()?;
 +            data.cast::<u8>().add(Look::rows_bytes(size, pitch) as usize).cast::<u32>().write_volatile(0);
-+            Some(Look { buffer, data: data as usize, size, pitch, format, asked: 0, heard: 0, at: now })
++            Some(Look { buffer, data: data as usize, size, pitch, format, home, tall, asked: 0, heard: 0, at: now })
 +        }
 +    }
 +
@@ -2102,28 +2253,45 @@ index 0000000..e53a6f4
 +        self.heard = self.asked;
 +        // SAFETY: the rows' copy is done, and no other is under way.
 +        let bytes = unsafe { std::slice::from_raw_parts(data, rows) };
-+        Some(seen(bytes, self.size, self.pitch as usize, self.format))
++        Some(seen(bytes, self.size, self.pitch as usize, self.format, [self.home, self.tall]))
 +    }
 +}
 +
-+/// What a piece of the interface shows, every [`STRIDE`]th texel read.
-+fn seen(bytes: &[u8], [width, height]: [u32; 2], pitch: usize, format: DXGI_FORMAT) -> Seen {
++/// What a piece of the interface shows, every [`STRIDE`]th texel read: its lowest `home` texel rows
++/// are the gauge's own place, and the plane is `tall` texels high.
++fn seen(bytes: &[u8], [width, height]: [u32; 2], pitch: usize, format: DXGI_FORMAT, [home, tall]: [u32; 2]) -> Seen {
 +    let ten_bit = format == DXGI_FORMAT_R10G10B10A2_UNORM;
-+    let third = width as usize / 3;
-+    let (mut texels, mut left, mut left_of) = (0, 0usize, 0usize);
-+    for row in bytes.chunks_exact(pitch).take(height as usize).step_by(STRIDE) {
-+        for (x, texel) in row[..width as usize * 4].chunks_exact(4).enumerate().step_by(STRIDE) {
-+            let alpha = if ten_bit { u32::from(texel[3] >> 6) * 85 } else { u32::from(texel[3]) };
-+            let shows = usize::from(alpha >= SEEN_ALPHA);
-+            texels += shows;
-+            if x < third {
-+                left += shows;
-+                left_of += 1;
++    let across = (width as usize).div_ceil(STRIDE);
++    let third = (width as usize / 3).div_ceil(STRIDE);
++    let tall = tall as f32 / STRIDE as f32;
++    let wide = ((PLATE_WIDE * tall) as usize).max(1);
++    let rows: Vec<Row> = bytes
++        .chunks_exact(pitch)
++        .take(height as usize)
++        .step_by(STRIDE)
++        .map(|row| {
++            let mut r = Row { shows: 0, left: 0, plate: false };
++            let (mut run, mut longest, mut at_left) = (0usize, 0usize, false);
++            for (i, texel) in row[..width as usize * 4].chunks_exact(4).step_by(STRIDE).enumerate() {
++                let alpha = if ten_bit { u32::from(texel[3] >> 6) * 85 } else { u32::from(texel[3]) };
++                if alpha < SEEN_ALPHA {
++                    run = 0;
++                    continue;
++                }
++                run += 1;
++                longest = longest.max(run);
++                r.shows += 1;
++                r.left += u16::from(i < third);
++                at_left |= i < across / 10;
 +            }
-+        }
-+    }
-+    Seen { texels, left: left as f32 / left_of.max(1) as f32 }
++            r.plate = longest >= wide && !at_left;
++            r
++        })
++        .collect();
++    let home = (home as usize).div_ceil(STRIDE).min(rows.len());
++    Seen { rows, home, third, tall }
 +}
++
 +/// Whether the interface is to be looked at now.
 +pub(super) fn due(now: Instant) -> bool {
 +    LOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|l| {
@@ -2145,14 +2313,17 @@ index 0000000..e53a6f4
 +}
 +
 +/// Records into `list` a copy of what `plane` (the title's interface, read by copies, its texels
-+/// as `viewed`) has over `rect` of an output of `out`.
++/// as `viewed`) has over `rect` of an output of `out`, where the gauge stands by itself, and over
++/// the `room` lines above it.
++#[allow(clippy::too_many_arguments)]
 +pub(super) fn ask(
 +    host: &crate::host::Host,
 +    list: &ID3D12GraphicsCommandList,
 +    plane: &ID3D12Resource,
 +    viewed: DXGI_FORMAT,
 +    out: [u32; 2],
-+    rect: [u32; 4],
++    [x, y, w, h]: [u32; 4],
++    room: u32,
 +    now: Instant,
 +) {
 +    if ![DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM].contains(&viewed) {
@@ -2161,15 +2332,17 @@ index 0000000..e53a6f4
 +    let Ok(list2) = list.cast::<ID3D12GraphicsCommandList2>() else { return };
 +    // SAFETY: a live resource.
 +    let of = unsafe { plane.GetDesc() };
-+    let Some([left, top, right, bottom]) = piece([of.Width as u32, of.Height], out, rect) else { return };
++    let room = room.min(y);
++    let Some([left, top, right, bottom]) = piece([of.Width as u32, of.Height], out, [x, y - room, w, h + room]) else { return };
++    let home = ((u64::from(h) * u64::from(of.Height)).div_ceil(u64::from(out[1].max(1))) as u32).min(bottom - top);
 +    let size = [right - left, bottom - top];
 +    let mut slot = LOOK.lock().unwrap_or_else(|e| e.into_inner());
 +    // Another piece, or the last look was lost: a new buffer, the old kept until no list names it.
-+    if slot.as_ref().is_none_or(|l| l.size != size || l.format != viewed || l.asked != l.heard) {
++    if slot.as_ref().is_none_or(|l| l.size != size || l.home != home || l.tall != of.Height || l.format != viewed || l.asked != l.heard) {
 +        if let Some(old) = slot.take() {
 +            crate::host::retire(old.buffer);
 +        }
-+        *slot = Look::new(host, size, viewed, now);
++        *slot = Look::new(host, size, viewed, [home, of.Height], now);
 +    }
 +    let Some(look) = slot.as_mut() else { return };
 +    look.asked = look.asked.wrapping_add(1);
@@ -2210,13 +2383,57 @@ index 0000000..e53a6f4
 +
 +    const FRAME: Duration = Duration::from_millis(10);
 +
-+    const NOTHING: Seen = Seen { texels: 0, left: 0.0 };
-+    /// Three rows of choices, and a car's card.
-+    const CHOICES: Seen = Seen { texels: 2500, left: 0.05 };
-+    const CARD: Seen = Seen { texels: 25_000, left: 1.0 };
++    // The corner of a 2560 x 1440 picture on the title's 4K plane: the gauge with its key panel, and
++    // the room above it.
++    const GAUGE: [u32; 4] = [2217, 1063, 300, 340];
++    const ROOM: u32 = 300;
++
++    /// What a look finds when the game draws `boxes` (left, top, right, bottom, at 1440p).
++    fn look(boxes: &[[u32; 4]]) -> Seen {
++        let [x, y, w, h] = GAUGE;
++        let [left, top, right, bottom] = piece([3840, 2160], [2560, 1440], [x, y - ROOM, w, h + ROOM]).expect("on the plane");
++        let (width, height) = (right - left, bottom - top);
++        let pitch = (width as usize * 4).next_multiple_of(256);
++        let mut bytes = vec![0u8; pitch * height as usize];
++        let to = |v: u32, from: u32, most: u32| ((v * 3 / 2).saturating_sub(from)).min(most) as usize;
++        for &[l, t, r, b] in boxes {
++            for row in to(t, top, height)..to(b, top, height) {
++                for col in to(l, left, width)..to(r, left, width) {
++                    bytes[row * pitch + col * 4 + 3] = 200;
++                }
++            }
++        }
++        seen(&bytes, [width, height], pitch, DXGI_FORMAT_R8G8B8A8_UNORM, [h * 3 / 2, 2160])
++    }
++
++    fn nothing() -> Seen {
++        look(&[])
++    }
++
++    /// Three rows of choices: a line of text (as if its letters' outlines touched) and a keycap.
++    fn choices() -> Seen {
++        look(&[
++            [2290, 1230, 2455, 1258], [2470, 1226, 2506, 1262], [2290, 1300, 2455, 1328], [2470, 1296, 2506, 1332],
++            [2290, 1369, 2455, 1397], [2470, 1365, 2506, 1401],
++        ])
++    }
++
++    /// A car's card.
++    fn card() -> Seen {
++        look(&[[2100, 900, 2518, 1403]])
++    }
++
++    /// A race, measured in a picture of one (2026-12-16): the lap and its plate, the place's plate,
++    /// the time's digits.
++    fn race_with(more: &[[u32; 4]]) -> Seen {
++        let mut boxes = vec![[2314, 1158, 2374, 1196], [2404, 1149, 2519, 1203], [2314, 1225, 2519, 1311]];
++        boxes.extend((0..9).map(|i| [2243 + 29 * i, 1338, 2243 + 29 * i + 25, 1395]));
++        boxes.extend(more);
++        look(&boxes)
++    }
 +
 +    /// Steps `m` for `ms` with a look answered every fifth frame; the way at the end.
-+    fn run(m: &mut Motion, now: &mut Instant, ms: u64, found: Seen) -> Way {
++    fn run(m: &mut Motion, now: &mut Instant, ms: u64, found: &Seen) -> Way {
 +        let mut way = m.way();
 +        for i in 0..ms / 10 {
 +            *now += FRAME;
@@ -2235,45 +2452,45 @@ index 0000000..e53a6f4
 +    fn the_gauge_fades_for_choices_and_comes_back() {
 +        let (mut m, mut now) = (Motion::new(), Instant::now());
 +        assert_eq!(m.step(now).fade, FADED, "its left side first");
-+        assert_eq!(run(&mut m, &mut now, 600, NOTHING).fade, WHOLE);
-+        let way = run(&mut m, &mut now, 500, CHOICES);
-+        assert_eq!(way, Way { fade: FADED, all: 0.0 }, "faded while the choices show");
++        assert_eq!(run(&mut m, &mut now, 600, &nothing()).fade, WHOLE);
++        let way = run(&mut m, &mut now, 500, &choices());
++        assert_eq!(way, Way { fade: FADED, all: 0.0, lift: 0.0 }, "faded while the choices show");
 +        assert!(!way.gone(), "and still there");
-+        assert_eq!(run(&mut m, &mut now, 400, NOTHING).fade, FADED, "still faded right after");
-+        assert_eq!(run(&mut m, &mut now, 900, NOTHING).fade, WHOLE, "and whole again");
++        assert_eq!(run(&mut m, &mut now, 400, &nothing()).fade, FADED, "still faded right after");
++        assert_eq!(run(&mut m, &mut now, 900, &nothing()).fade, WHOLE, "and whole again");
 +    }
 +
 +    #[test]
 +    fn it_goes_altogether_under_a_card() {
 +        let (mut m, mut now) = (Motion::new(), Instant::now());
 +        m.step(now);
-+        run(&mut m, &mut now, 600, NOTHING);
-+        assert!(run(&mut m, &mut now, 900, CARD).gone());
++        run(&mut m, &mut now, 600, &nothing());
++        assert!(run(&mut m, &mut now, 900, &card()).gone());
 +        // The card gives way to choices: the left side comes up again.
-+        assert_eq!(run(&mut m, &mut now, 900, CHOICES), Way { fade: FADED, all: 0.0 });
-+        assert_eq!(run(&mut m, &mut now, 1500, NOTHING).fade, WHOLE);
++        assert_eq!(run(&mut m, &mut now, 900, &choices()), Way { fade: FADED, all: 0.0, lift: 0.0 });
++        assert_eq!(run(&mut m, &mut now, 1500, &nothing()).fade, WHOLE);
 +    }
 +
 +    #[test]
 +    fn one_look_at_a_passing_marker_fades_nothing() {
 +        let (mut m, mut now) = (Motion::new(), Instant::now());
 +        m.step(now);
-+        run(&mut m, &mut now, 600, NOTHING);
++        run(&mut m, &mut now, 600, &nothing());
 +        now += FRAME;
-+        m.hear(CHOICES, now);
++        m.hear(&choices(), now);
 +        assert_eq!(m.step(now).fade, WHOLE);
-+        assert_eq!(run(&mut m, &mut now, 300, NOTHING).fade, WHOLE);
++        assert_eq!(run(&mut m, &mut now, 300, &nothing()).fade, WHOLE);
 +    }
 +
 +    #[test]
 +    fn it_comes_up_faded_while_choices_show() {
 +        let (mut m, mut now) = (Motion::new(), Instant::now());
 +        m.step(now);
-+        assert_eq!(run(&mut m, &mut now, 2000, CHOICES), Way { fade: FADED, all: 0.0 });
++        assert_eq!(run(&mut m, &mut now, 2000, &choices()), Way { fade: FADED, all: 0.0, lift: 0.0 });
 +        // Hidden a while (out of the car), it comes up anew.
 +        now += Duration::from_secs(3);
 +        assert_eq!(m.step(now).fade, FADED);
-+        assert_eq!(run(&mut m, &mut now, 700, NOTHING).fade, WHOLE);
++        assert_eq!(run(&mut m, &mut now, 700, &nothing()).fade, WHOLE);
 +    }
 +
 +    #[test]
@@ -2299,23 +2516,70 @@ index 0000000..e53a6f4
 +    fn only_what_is_drawn_counts() {
 +        let (w, h, pitch) = (90u32, 60u32, 512usize);
 +        let mut bytes = vec![0u8; pitch * h as usize];
-+        assert_eq!(seen(&bytes, [w, h], pitch, DXGI_FORMAT_R8G8B8A8_UNORM), NOTHING);
++        let found = |bytes: &[u8], format| seen(bytes, [w, h], pitch, format, [h, 2160]).over(0.0);
++        assert_eq!(found(&bytes, DXGI_FORMAT_R8G8B8A8_UNORM), (0, 0.0));
 +        // Bytes past a row's texels are not the plane's.
 +        for row in bytes.chunks_exact_mut(pitch) {
 +            row[w as usize * 4..].fill(255);
 +        }
-+        assert_eq!(seen(&bytes, [w, h], pitch, DXGI_FORMAT_R8G8B8A8_UNORM), NOTHING);
++        assert_eq!(found(&bytes, DXGI_FORMAT_R8G8B8A8_UNORM), (0, 0.0));
 +        for row in bytes.chunks_exact_mut(pitch).skip(6).take(30) {
 +            for texel in row[..60 * 4].chunks_exact_mut(4) {
 +                texel[3] = 200;
 +            }
 +        }
-+        let half = seen(&bytes, [w, h], pitch, DXGI_FORMAT_R8G8B8A8_UNORM);
-+        assert_eq!(half, Seen { texels: 10 * 20, left: 0.5 });
-+        assert!(seen(&bytes, [w, h], pitch, DXGI_FORMAT_R10G10B10A2_UNORM).texels >= ENOUGH);
++        assert_eq!(found(&bytes, DXGI_FORMAT_R8G8B8A8_UNORM), (10 * 20, 0.5));
++        assert!(found(&bytes, DXGI_FORMAT_R10G10B10A2_UNORM).0 >= ENOUGH);
++    }
++
++    /// The gauge's bottom line when lifted by `lift`, at 1440p.
++    fn bottom(lift: f32) -> f32 {
++        (GAUGE[1] + GAUGE[3]) as f32 - lift * 1440.0
++    }
++
++    #[test]
++    fn only_a_race_lifts_the_gauge() {
++        for (what, seen) in [("nothing", nothing()), ("choices", choices()), ("a card", card())] {
++            assert_eq!(seen.race(), 0.0, "{what}");
++        }
++        let race = race_with(&[]);
++        let at = bottom(race.race());
++        assert!((1133.0..=1141.0).contains(&at), "just above the lap (1149): {at}");
++        assert_eq!(race.over(race.race()).0, 0, "nothing over it there");
++        // Choices well above the race's lines are no part of them.
++        let more = race_with(&[[2290, 1070, 2455, 1098], [2470, 1066, 2506, 1102]]);
++        assert_eq!(more.race(), race.race());
++        assert!(more.over(more.race()).0 >= ENOUGH, "and it fades for them up there");
++    }
++
++    #[test]
++    fn it_stands_whole_above_a_race_and_comes_down_after() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        m.step(now);
++        assert_eq!(run(&mut m, &mut now, 900, &nothing()), Way::default());
++        let race = race_with(&[]);
++        let up = race.race();
++        let mut most = 0.0f32;
++        for _ in 0..8 {
++            most = most.max(run(&mut m, &mut now, 100, &race).fade);
++        }
++        assert_eq!(most, WHOLE, "it does not fade on its way");
++        assert_eq!(run(&mut m, &mut now, 500, &race), Way { fade: WHOLE, all: 0.0, lift: up });
++        // The race's lines gone for a second: it stays up there.
++        assert_eq!(run(&mut m, &mut now, 1000, &nothing()).lift, up);
++        assert_eq!(run(&mut m, &mut now, 300, &race).lift, up);
++        assert_eq!(run(&mut m, &mut now, 3000, &nothing()), Way::default(), "down again after the race");
++    }
++
++    #[test]
++    fn it_comes_up_above_a_race_at_once() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        m.step(now);
++        let race = race_with(&[]);
++        assert_eq!(run(&mut m, &mut now, 60, &race).lift, race.race(), "no way to go: it was hidden");
++        assert_eq!(run(&mut m, &mut now, 900, &race).fade, WHOLE);
 +    }
 +}
-\ No newline at end of file
 diff --git a/crates/larp-gpu/src/overlay/gauge.rs b/crates/larp-gpu/src/overlay/gauge.rs
 new file mode 100644
 index 0000000..75113a2

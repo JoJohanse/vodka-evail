@@ -28,6 +28,8 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
   (Drink, Throw, Put away, phone buttons), the speedometer fades toward its right side
   and the choices are drawn on top of it. When a whole card or message covers the corner, it goes
   away until that is gone.
+- **Readable in races**: while a race shows its lap, place and time in the lower right corner, the
+  speedometer stands whole right above them, and goes back down after the race.
 - **km/h or mph**.
 - **Where and how big**: lower right (the default), lower middle or right middle, at 80, 100, 125
   or 150 %. It scales with the screen height, so it fits 1080p, 1440p, 4K and ultrawide alike.
@@ -78,7 +80,7 @@ The download has no game files and no `evail.bin`: `evail-pack.exe` makes it on 
 4. Copy `out\vodka.exe` and `out\evail.bin` next to the `vodka.exe` of your vodka install. Keep a copy of the original `vodka.exe`.
 5. Start vodka as usual and get in a vehicle. **F4** opens the menu (on a controller: right stick held in + d-pad down).
 
-Updating from v1.1.0? Replace both files: the new `vodka.exe` needs the new `evail.bin` for the day and night colours.
+Updating from v1.2.0? Only `vodka.exe` has to be replaced. From v1.1.0, replace both files: the new `vodka.exe` needs the new `evail.bin` for the day and night colours.
 
 To remove it, put the original `vodka.exe` back and delete `evail.bin`. To start once without it, set `LARP_EVAIL=0`.
 
@@ -100,7 +102,8 @@ the keyboard nor the controller.
 ## Known limits
 
 - When the game renders its interface straight into a **4K (2160p) picture**, the speedometer cannot
-  see the game's choices there: it stays as it is, on top, and hides while the vehicle menu is held open.
+  see what the game shows there: it stays as it is, on top of the game's choices and a race's lap and
+  time, and hides while the vehicle menu is held open.
 
 ## Credits
 
