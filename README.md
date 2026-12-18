@@ -11,6 +11,8 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 ![Looks like the minimap, by day and by night](images/gallery-1-speedometer.jpg)
 
+![Your GPS route, out in the world](images/gallery-6-route.jpg)
+
 ![A dial for every vehicle](images/gallery-4-vehicles.jpg)
 
 ![Steps aside for the game's choices](images/gallery-5-choices.jpg)
