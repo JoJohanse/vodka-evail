@@ -79,6 +79,13 @@ pub fn threads() -> Vec<Thread> {
     out
 }
 
+/// Whether the thread still runs and has a store for what it creates. The commands that create
+/// something for a script crash without one.
+pub fn has_store(t: &Thread) -> bool {
+    // SAFETY: `statics` has just found the thread alive in its slot.
+    statics(t).is_some() && plausible(unsafe { rd::<usize>(t.ptr + st::RESOURCES) })
+}
+
 /// The size of a thread's statics block in bytes (`None` if it is gone).
 pub fn statics_len(t: &Thread) -> Option<usize> {
     statics(t).map(|(_, l)| l)

@@ -1,18 +1,18 @@
 <#
 .SYNOPSIS
-Builds vodka with Evail Speedometer from source, and makes evail.bin from your own game file.
+Builds vodka with Evail's DriveHUD from source, and makes evail.bin from your own game file.
 
 .DESCRIPTION
 1. Clones vodka at the tag the patch is made for (github.com/skuza-oss/vodka) into build\, and
    applies vodka\vodka-<tag>-evail.patch.
 2. Builds vodka.exe the way vodka's own releases are built (fat LTO, x86-64-v3).
-3. Builds the speedometer mod and evail-pack, then packs evail.bin from the game file you name.
+3. Builds the DriveHUD mod and evail-pack, then packs evail.bin from the game file you name.
    evail.bin holds a few bytes of that file, so make it yourself and don't share it.
 
 Results: out\vodka.exe and out\evail.bin.
 
 With -Release it makes the ready-made download instead, and needs no game file:
-out\evail-speedometer-<Version>-vodka-<tag>.zip with vodka.exe, evail-pack.exe and
+out\evail-drivehud-<Version>-vodka-<tag>.zip with vodka.exe, evail-pack.exe and
 make-evail-bin.cmd, but no evail.bin (each player makes their own from their own game file).
 Run it from a folder outside your user folder (such as C:\vodka-evail): the programs name the
 folder they were built in, and the download is refused if that is your user folder.
@@ -30,19 +30,19 @@ The vodka version to build. Only the tag the patch is named after is known to wo
 Make the ready-made download (the zip on the Releases page) instead of evail.bin.
 
 .PARAMETER Version
-The speedometer version written into the download's name and text.
+The DriveHUD version written into the download's name and text.
 
 .EXAMPLE
 .\build.ps1 -Game "D:\GTA VI\game_scarlett_master.exe"
 
 .EXAMPLE
-.\build.ps1 -Release -Version v1.2.2
+.\build.ps1 -Release -Version v1.3.0
 #>
 param(
     [string]$Game,
     [string]$VodkaTag = 'v0.7.7',
     [switch]$Release,
-    [string]$Version = 'v1.2.2'
+    [string]$Version = 'v1.3.0'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -133,13 +133,13 @@ try { Run 'cargo build (vodka)' { cargo build --release --locked -p larp --targe
 Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\vodka.exe') (Join-Path $out 'vodka.exe') -Force
 Remove-Item env:CARGO_TARGET_DIR, env:CARGO_ENCODED_RUSTFLAGS, env:CARGO_PROFILE_RELEASE_LTO, env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 
-Step 'Building the speedometer mod and evail-pack'
+Step 'Building the DriveHUD mod and evail-pack'
 $mod = Join-Path $here 'evail\mods\examples\speedometer'
 # The mod's own link flags are in its .cargo\config.toml; --config adds the path flags to them.
 $modFlags = 'target.x86_64-pc-windows-msvc.rustflags=[' + ((Remap-Flags | ForEach-Object { "'$_'" }) -join ', ') + ']'
 Push-Location $mod
 try { Run 'cargo build (speedometer)' { cargo build --release --config $modFlags } } finally { Pop-Location }
-# evail-pack carries the mod it links: the speedometer and its settings.
+# evail-pack carries the mod it links: DriveHUD and its settings.
 $env:ZROX_DEFAULT_MOD = Join-Path $mod 'target\x86_64-pc-windows-msvc\release\zrox_speedometer.dll'
 $env:ZROX_DEFAULT_CONFIG = Join-Path $mod 'zrox.toml'
 $env:CARGO_ENCODED_RUSTFLAGS = (Remap-Flags) -join [char]0x1f
@@ -158,7 +158,7 @@ if ($Release) {
         if ($mine) { throw "$(Split-Path -Leaf $f) holds your user folder $mine times: build from a folder outside it (such as C:\vodka-evail)" }
         "$(Split-Path -Leaf $f): your user folder 0 times, this folder $(Count-Path $f $here) times"
     }
-    $name = "evail-speedometer-$Version-vodka-$VodkaTag"
+    $name = "evail-drivehud-$Version-vodka-$VodkaTag"
     $dir = Join-Path $out $name
     if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
     New-Item -ItemType Directory $dir | Out-Null
@@ -197,8 +197,8 @@ exit /b 1
 '@
     [IO.File]::WriteAllText((Join-Path $dir 'make-evail-bin.cmd'), ($cmd.Replace("`r`n", "`n").Replace("`n", "`r`n")))
     $txt = @"
-Evail Speedometer $Version for vodka $VodkaTag
-A speedometer for each kind of vehicle, a key panel and a small F4 menu.
+Evail's DriveHUD $Version for vodka $VodkaTag (formerly Evail's Speedometer)
+A speedometer in four styles, your GPS route, a key panel and a small F4 menu.
 
 INSTALL
 1. Install vodka $VodkaTag (https://github.com/skuza-oss/vodka/releases) and check that the game runs.
@@ -207,14 +207,14 @@ INSTALL
 3. In your vodka folder (where its vodka.exe is), rename vodka.exe to vodka.exe.original.
 4. Copy vodka.exe and evail.bin from this folder into your vodka folder.
 5. Start vodka as usual and get in a vehicle: the speedometer shows. F4 opens its menu
-   (on a controller: hold the right stick in and press d-pad down). Position and Size in the
-   menu move it and make it bigger or smaller.
+   (on a controller: hold the right stick in and press d-pad down). Style, Position and Size
+   in the menu change how it looks, move it and make it bigger or smaller.
    Another mod on F4 too? In evail-keys.ini (in your vodka folder after the first start),
    change (or add) the line "Menu key = F4" to another key, such as "Menu key = F3".
 
 REMOVE
 Delete vodka.exe and evail.bin in your vodka folder, and rename vodka.exe.original back to vodka.exe.
-To start once without the speedometer, set LARP_EVAIL=0.
+To start once without DriveHUD, set LARP_EVAIL=0.
 
 ABOUT THESE FILES
 vodka.exe       vodka $VodkaTag built from source with the patch in the repository below.

@@ -1,13 +1,13 @@
 //! The speedometer's reading. As often as the game lets it: what the player sits in (its kind from
 //! the vehicle roster, vehicle_kinds.rs, its name from the game, its top speed from
 //! GET_VEHICLE_ESTIMATED_MAX_SPEED) and what it does (speed, gear and revs, height above the
-//! ground, climb, heading, reversing), for the host to draw a gauge of that kind. On foot and in
-//! cutscenes: hidden.
+//! ground, climb, heading, reversing), for the host to draw a gauge of that kind. On foot, in
+//! cutscenes and (Hide in first person) in first person: hidden.
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use zrox::speedo::{self, Kind, Reading};
-use zrox::{Flow, Game};
+use zrox::{Flow, Game, ScriptHandle};
 
 use crate::{natives, vehicle_kinds};
 
@@ -40,6 +40,8 @@ pub struct State {
     last_ms: u64,
     /// A cutscene played at the last reading.
     cutscene: bool,
+    /// The gauge was hidden for first person at the last reading.
+    first_person: bool,
 }
 
 impl State {
@@ -92,11 +94,51 @@ impl State {
             _ => Kind::Car,
         }
     }
+
+    /// Looks up what the vehicle is, when it is another than last time.
+    fn identify(&mut self, g: &Game<'_>, model: u64, handle: ScriptHandle) {
+        if self.kind.is_some() && model == self.model {
+            return;
+        }
+        self.learn(g);
+        self.model = model;
+        self.kind = Some(self.kind_of(model));
+        self.name = match self.names.binary_search_by_key(&model, |e| e.0) {
+            Ok(i) => self.names[i].1.clone(),
+            Err(_) => String::new(),
+        };
+        self.top = natives::vehicle_top_speed(g, handle).unwrap_or(0.0);
+        self.hovering_ms = 0;
+        zrox::log!("speedometer: {:?} \"{}\" top {:.0} km/h", self.kind, self.name, self.top * 3.6);
+    }
+
+    /// Where the player is, how they face and how fast they go, in a vehicle that uses the roads.
+    pub fn on_the_road(&mut self, g: &Game<'_>) -> Option<crate::route::Drive> {
+        let me = g.player().ok()?;
+        let v = me.vehicle().ok()??;
+        self.identify(g, v.model().ok()?.hash(), v.handle().ok()?);
+        if matches!(self.kind, Some(Kind::Boat | Kind::JetSki | Kind::Helicopter | Kind::Plane)) {
+            return None;
+        }
+        Some(crate::route::Drive { me: v.position().ok()?, facing: v.heading().ok()?, speed: v.velocity().ok()?.length() })
+    }
 }
 
-/// One reading: the gauge for the vehicle the player is in, or hidden; `keys`: with the vehicle's
-/// keys above it; `mph`: the speed in mph.
-pub fn step(g: &Game<'_>, s: &mut State, on: bool, keys: bool, mph: bool) -> zrox::Result<Flow> {
+/// What [`step`] shows.
+pub struct Show {
+    pub on: bool,
+    /// The vehicle's keys above the gauge.
+    pub keys: bool,
+    pub mph: bool,
+    /// The style has lamps for the vehicle's functions.
+    pub lamps: bool,
+    /// Not in first person, where the car has a dashboard of its own.
+    pub hide_in_first_person: bool,
+}
+
+/// One reading: the gauge for the vehicle the player is in, or hidden.
+pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
+    let Show { on, keys, mph, lamps, hide_in_first_person } = *show;
     let now = g.now_ms();
     let dt = if s.last_ms == 0 { 100 } else { now.saturating_sub(s.last_ms).min(1000) as u32 };
     s.last_ms = now;
@@ -107,6 +149,12 @@ pub fn step(g: &Game<'_>, s: &mut State, on: bool, keys: bool, mph: bool) -> zro
     }
     let me = if on && !cutscene { g.player().ok() } else { None };
     let vehicle = me.as_ref().and_then(|me| me.vehicle().ok().flatten());
+    let first_person = hide_in_first_person && vehicle.is_some() && natives::first_person(g);
+    if first_person != s.first_person {
+        s.first_person = first_person;
+        zrox::log!("speedometer: {}", if first_person { "first person, hidden" } else { "no longer hidden for first person" });
+    }
+    let vehicle = vehicle.filter(|_| !first_person);
     let Some(v) = vehicle else {
         speedo::show(None);
         s.hovering_ms = 0;
@@ -114,18 +162,7 @@ pub fn step(g: &Game<'_>, s: &mut State, on: bool, keys: bool, mph: bool) -> zro
     };
     let model = v.model()?.hash();
     let handle = v.handle()?;
-    if s.kind.is_none() || model != s.model {
-        s.learn(g);
-        s.model = model;
-        s.kind = Some(s.kind_of(model));
-        s.name = match s.names.binary_search_by_key(&model, |e| e.0) {
-            Ok(i) => s.names[i].1.clone(),
-            Err(_) => String::new(),
-        };
-        s.top = natives::vehicle_top_speed(g, handle).unwrap_or(0.0);
-        s.hovering_ms = 0;
-        zrox::log!("speedometer: {:?} \"{}\" top {:.0} km/h", s.kind, s.name, s.top * 3.6);
-    }
+    s.identify(g, model, handle);
     let mut kind = s.kind.unwrap_or(Kind::Car);
     let velocity = v.velocity()?;
     let speed = velocity.length();
@@ -182,9 +219,13 @@ pub fn step(g: &Game<'_>, s: &mut State, on: bool, keys: bool, mph: bool) -> zro
         rpm: drivetrain.map_or(-1.0, |(_, rpm, _)| rpm),
         redline: drivetrain.map_or(0.0, |(_, _, redline)| redline),
         flags,
-        functions: if keys { crate::functions::state(g, &v) } else { 0 },
+        // The key panel shows them, and the styles' lamps.
+        functions: if keys || lamps { crate::functions::state(g, &v) } else { 0 },
         name: &s.name,
     };
+    // The horizon of the dashboard and the head-up display.
+    let turned = if flying { v.rotation().ok() } else { None };
+    speedo::attitude(turned.map_or(f32::NAN, |t| t.pitch.to_degrees()), turned.map_or(f32::NAN, |t| t.roll.to_degrees()));
     speedo::show(Some(&r));
     Ok(Flow::Continue)
 }

@@ -67,6 +67,7 @@ mod particles;
 mod prompt;
 mod registry;
 mod runtime;
+pub mod route;
 pub mod scaleform;
 pub mod schedule;
 pub mod scripts;
@@ -138,7 +139,53 @@ pub mod speedo {
     /// places above, `percent` the size (100 the normal one; the host takes 50 to 200).
     pub fn layout(place: u32, percent: u32) {
         let word = (place & 0xFF) | (percent.min(0xFF) << 8);
-        crate::runtime::LAYOUT.store(word, core::sync::atomic::Ordering::Relaxed);
+        crate::runtime::LAYOUT.update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |w| (w & !0xFFFF) | word);
+    }
+
+    /// Styles for [`style`] (2026-12-18): the gauge as it was (the default), a small plate with
+    /// the numbers and lamps only, a car's dashboard (two dials; an aircraft's instrument panel),
+    /// and numbers on the windshield, without a plate.
+    pub const STANDARD: u32 = 0;
+    pub const MINIMAL: u32 = 1;
+    pub const DASHBOARD: u32 = 2;
+    pub const WINDSHIELD: u32 = 3;
+
+    /// How the host draws the gauge: one of the styles above (a host without styles draws the
+    /// standard one).
+    pub fn style(style: u32) {
+        crate::runtime::LAYOUT.update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |w| {
+            (w & !0xFF_0000) | ((style & 0xFF) << 16)
+        });
+    }
+
+    /// The vehicle's pitch (nose up positive) and roll (right side down positive) in degrees, for
+    /// the dashboard's and the windshield's horizon; NaN when unknown. Before [`show`].
+    pub fn attitude(pitch: f32, roll: f32) {
+        crate::runtime::publish_attitude(pitch, roll);
+    }
+
+    /// What the strip above the gauge says of the GPS route (2026-12-18).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Directions {
+        /// The route's colour, 0xRRGGBB.
+        pub color: u32,
+        /// Metres left to the goal.
+        pub left: f32,
+        /// The next turn: degrees (left positive, 45, 90, 135 or 180 either way) and the metres to
+        /// it.
+        pub turn: Option<(i32, f32)>,
+    }
+
+    /// Shows the route above the gauge, or takes it away with `None`. Before [`show`].
+    pub fn directions(d: Option<Directions>) {
+        crate::runtime::publish_directions(d);
+    }
+
+    /// Whether the host keeps room for the route's strip between the gauge and the menu.
+    pub fn route_strip(on: bool) {
+        crate::runtime::LAYOUT.update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |w| {
+            (w & !(1 << 24)) | (u32::from(on) << 24)
+        });
     }
 
     /// One reading of the vehicle the player is in.
@@ -204,7 +251,7 @@ pub use vehicles::{Door, Seat};
 pub use zrox_rt::hash;
 pub use zrox_rt::hooks;
 pub use zrox_rt::keys::{Chord, Key};
-pub use zrox_rt::math::{heading_of, look_direction, Rotation, Vec3};
+pub use zrox_rt::math::{heading_of, look_direction, wrap_angle, Rotation, Vec3};
 pub use world::{weather, Date, WeatherState};
 
 /// Host Windows process primitives (PEB-resolved Win32 APIs and runtime mutex) for low-level mods.

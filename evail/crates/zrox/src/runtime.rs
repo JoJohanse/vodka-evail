@@ -1255,6 +1255,36 @@ mod pad_share {
     // 2026-12-16 (the gauge in the map's day and night colours): the game's clock, the minutes
     // since midnight and one (0 = an older Evail that does not say).
     const CLOCK: usize = 1732;
+    // 2026-12-18 (the styles' horizon): the vehicle's pitch and roll in hundredths of a degree
+    // (i32; i32::MIN unknown, 0 from an older Evail).
+    const ATT_PITCH: usize = 1736;
+    const ATT_ROLL: usize = 1740;
+
+    /// Publishes the vehicle's pitch and roll (hundredths of a degree) for the host.
+    pub fn write_attitude(page: usize, pitch: i32, roll: i32) {
+        word(page, ATT_PITCH).store(pitch as u32, Ordering::Relaxed);
+        word(page, ATT_ROLL).store(roll as u32, Ordering::Relaxed);
+    }
+
+    // 2026-12-18 (the GPS route above the gauge, crate::speedo::directions): 1 while there is one,
+    // its colour (0xRRGGBB), the metres left, the next turn in degrees (i32, left positive, 0 none)
+    // and the metres to it.
+    const NAV_SHOW: usize = 1744;
+    const NAV_COLOR: usize = 1748;
+    const NAV_LEFT: usize = 1752;
+    const NAV_TURN: usize = 1756;
+    const NAV_TURN_AT: usize = 1760;
+
+    /// Publishes the route's strip: colour, metres left, turn, metres to it.
+    pub fn write_directions(page: usize, d: Option<(u32, u32, i32, u32)>) {
+        if let Some((color, left, turn, at)) = d {
+            word(page, NAV_COLOR).store(color, Ordering::Relaxed);
+            word(page, NAV_LEFT).store(left, Ordering::Relaxed);
+            word(page, NAV_TURN).store(turn as u32, Ordering::Relaxed);
+            word(page, NAV_TURN_AT).store(at, Ordering::Relaxed);
+        }
+        word(page, NAV_SHOW).store(u32::from(d.is_some()), Ordering::Release);
+    }
 
     /// Publishes the speedometer's state for the host.
     pub fn write_speed(page: usize, show: bool, cms: u32) {
@@ -1316,6 +1346,27 @@ pub fn publish_speed(speed: Option<f32>) {
     };
     let cms = speed.filter(|s| s.is_finite() && *s >= 0.0).map_or(0, |s| (s * 100.0).min(100_000.0) as u32);
     pad_share::write_speed(p, speed.is_some(), cms);
+}
+
+/// The vehicle's pitch and roll in degrees (crate::speedo::attitude), NaN unknown.
+pub fn publish_attitude(pitch: f32, roll: f32) {
+    let Some(p) = pad_share::found().filter(|&p| pad_share::host_draws(p)) else {
+        return;
+    };
+    let cdeg = |v: f32| if v.is_finite() { (v.clamp(-360.0, 360.0) * 100.0) as i32 } else { i32::MIN };
+    pad_share::write_attitude(p, cdeg(pitch), cdeg(roll));
+}
+
+/// The GPS route above the gauge (crate::speedo::directions).
+pub fn publish_directions(d: Option<crate::speedo::Directions>) {
+    let Some(p) = pad_share::found().filter(|&p| pad_share::host_draws(p)) else {
+        return;
+    };
+    let metres = |v: f32| if v.is_finite() { v.clamp(0.0, 1e6) as u32 } else { 0 };
+    pad_share::write_directions(
+        p,
+        d.map(|d| (d.color & 0xFF_FFFF, metres(d.left), d.turn.map_or(0, |t| t.0), d.turn.map_or(0, |t| metres(t.1)))),
+    );
 }
 
 /// Evail speedometer, second version (2026-12-14): a whole reading, or `None` to hide the gauge.

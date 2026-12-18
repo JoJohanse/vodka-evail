@@ -539,6 +539,58 @@ pub fn waypoint() -> Option<(f32, f32)> {
     }
 }
 
+/// A GPS route the map shows.
+pub struct GpsRoute {
+    /// 0 the player's own waypoint, 1 to 3 a mission's.
+    pub slot: usize,
+    /// The hash of its colour's name.
+    pub color: u32,
+    /// The map shows it.
+    pub on_map: bool,
+    /// The point the player is at, if the game says.
+    pub player_at: Option<usize>,
+    /// From the start to the goal.
+    pub points: Vec<Vec3>,
+}
+
+/// The GPS route in use, if there is one. The game may work on it on another thread, so one that
+/// changed under the reading, or doesn't look like a route, counts as none this time.
+pub fn gps_route() -> Option<GpsRoute> {
+    use g::gps;
+    // SAFETY: pinned by a verified site; plain reads inside the slots the manager points at.
+    unsafe {
+        let m = rd::<usize>(game_addr(g::GPS_MGR));
+        if !plausible(m) {
+            return None;
+        }
+        let slots = rd::<usize>(m + gps::SLOTS);
+        if !plausible(slots) {
+            return None;
+        }
+        let (slot, s) = (0..gps::SLOT_COUNT).map(|i| (i, slots + i * gps::SLOT_SIZE)).find(|&(_, s)| rd::<u8>(s + gps::IN_USE) != 0)?;
+        let count = rd::<i32>(s + gps::COUNT);
+        if !(2..=gps::MAX_POINTS).contains(&count) {
+            return None;
+        }
+        let points: Vec<Vec3> = (0..count as usize)
+            .map(|i| {
+                let p = s + gps::POINTS + i * gps::POINT_SIZE;
+                Vec3::new(rd::<f32>(p), rd::<f32>(p + 4), rd::<f32>(p + 8))
+            })
+            .collect();
+        let at = rd::<i32>(s + gps::PLAYER_AT);
+        let changed = rd::<i32>(s + gps::COUNT) != count || rd::<u8>(s + gps::IN_USE) == 0;
+        let odd = points.iter().any(|p| !p.is_finite() || p.x.abs() > 50_000.0 || p.y.abs() > 50_000.0 || p.z.abs() > 5_000.0);
+        (!changed && !odd).then(|| GpsRoute {
+            slot,
+            color: rd::<u32>(s + gps::COLOR),
+            on_map: rd::<u8>(s + gps::ON_MAP) != 0,
+            player_at: (0..count).contains(&at).then_some(at as usize),
+            points,
+        })
+    }
+}
+
 /// The terrain height at (x, y) from the height map (`None` while it isn't loaded).
 pub fn terrain_height(x: f32, y: f32) -> Option<f32> {
     let h = game_fn!(g::HEIGHTMAP_HEIGHT, fn(f32, f32) -> f32)(x, y);

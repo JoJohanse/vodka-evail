@@ -6,7 +6,7 @@
 //! vector two (x|y, z), a float or bool one.
 
 use zrox::commands::Args;
-use zrox::{Error, Game, Result, ScriptHandle};
+use zrox::{Error, Game, Result, ScriptHandle, Vec3};
 
 /// Calls `hash`; [`Error::NotFound`] when this build has no such command.
 fn call(g: &Game<'_>, hash: u64, a: &Args) -> Result<()> {
@@ -110,4 +110,105 @@ pub fn door_lock_status(g: &Game<'_>, veh: ScriptHandle) -> Option<i32> {
     a.handle(veh);
     // SAFETY: the arguments the NativeDB lists.
     Some(unsafe { g.call_by_hash(0xB0DB_962C_3798_02EB, &a, 1) }?.i32())
+}
+
+// 2026-12-18: first person, the GPS route's colour and the arrows on the road.
+
+/// Whether the game is in first person (IS_FIRST_PERSON_CAMERA_ACTIVE; its three switches are what
+/// MKTrainerVI passes, https://github.com/mikakod/MKTrainerVI, GPL-3.0, and what the handler's code
+/// reads: the plain test of the view).
+pub fn first_person(g: &Game<'_>) -> bool {
+    let mut a = Args::new();
+    a.bool(true).bool(false).bool(false);
+    // SAFETY: the three bools the handler reads.
+    unsafe { g.call_by_hash(0xE391_F2AC_5DB3_E2CB, &a, 1) }.is_some_and(|r| r.u64() & 0xFF != 0)
+}
+
+/// The colour with this name's hash, 0xRRGGBB (_GET_COLOR_FROM_NAME: red, green, blue and alpha as
+/// whole numbers to 255).
+pub fn color_from_name(g: &Game<'_>, name: u32) -> Option<u32> {
+    let mut c = [0u32; 4];
+    let p = c.as_mut_ptr();
+    let mut a = Args::new();
+    a.u32(name);
+    for i in 0..4 {
+        a.ptr(p.wrapping_add(i).cast_const());
+    }
+    // SAFETY: the hash and four pointers to whole numbers that live through the call.
+    unsafe { g.call_by_hash(0x0506_4E36_467E_22D2, &a, 1) }?;
+    // SAFETY: just written by the command, or still 0.
+    let c = unsafe { core::ptr::read_volatile(&c) };
+    Some((c[0].min(255) << 16) | (c[1].min(255) << 8) | c[2].min(255))
+}
+
+/// The kind of marker that draws a model ([`MarkerType::id`]).
+const MODEL_MARKER: u64 = 0x5BEA_AD65_474B_79D6;
+/// The race chevron among the game's model markers. That the chevrons are markers, and this name,
+/// are from GPS Heads-Up Display by garuspl (https://github.com/garuspl/gta6-gps-hud); the layout
+/// below is what the command's own code reads in build 1.0.2.1.
+const CHEVRON: u32 = 0x0C5B_4035;
+
+#[repr(C, align(16))]
+struct MarkerType {
+    unused: [u64; 2],
+    id: u64,
+    unused_too: u64,
+}
+static MODEL_MARKER_TYPE: MarkerType = MarkerType { unused: [0; 2], id: MODEL_MARKER, unused_too: 0 };
+
+/// What _CREATE_MARKER is given, from its second word on: it starts 8 bytes into a 16-byte aligned
+/// block, which puts the vectors where the code's aligned reads need them.
+#[repr(C, align(16))]
+struct Marker {
+    before: u64,
+    kind: *const MarkerType,
+    marker: u32,
+    unused: [u32; 3],
+    at: [f32; 4],
+    color: u32,
+    unused_2: [u32; 3],
+    turned: [f32; 4],
+    scale: [f32; 4],
+    opacity: f32,
+    unused_3: [u32; 3],
+}
+const _: () = {
+    assert!(core::mem::offset_of!(Marker, marker) == 8 + 0x08);
+    assert!(core::mem::offset_of!(Marker, at) == 8 + 0x18);
+    assert!(core::mem::offset_of!(Marker, color) == 8 + 0x28);
+    assert!(core::mem::offset_of!(Marker, turned) == 8 + 0x38);
+    assert!(core::mem::offset_of!(Marker, scale) == 8 + 0x48);
+    assert!(core::mem::offset_of!(Marker, opacity) == 8 + 0x58);
+};
+
+/// Puts up a race chevron at `at`: the model is 1 m wide (x), 0.66 m tall with its tip up (z) and
+/// 0.16 m thick (y). `turned` in radians about x, y and z (the heading), y first; `scale` along the
+/// model's own axes; the colour by its name's hash. Its number, or `None` when the game has no room
+/// for it. Only inside `Script::run_as` of a script that can own it: it crashes the game otherwise.
+pub fn create_chevron(g: &Game<'_>, at: Vec3, turned: [f32; 3], scale: [f32; 3], color: u32) -> Option<i32> {
+    let m = Marker {
+        before: 0,
+        kind: &MODEL_MARKER_TYPE,
+        marker: CHEVRON,
+        unused: [0; 3],
+        at: [at.x, at.y, at.z, 0.0],
+        color,
+        unused_2: [0; 3],
+        turned: [turned[0], turned[1], turned[2], 0.0],
+        scale: [scale[0], scale[1], scale[2], 1.0],
+        opacity: 1.0,
+        unused_3: [0; 3],
+    };
+    let mut a = Args::new();
+    a.ptr(&m.kind);
+    // SAFETY: a pointer to the description the command copies out of during the call.
+    let made = unsafe { g.call_by_hash(0x3EE3_A8ED_B00C_611A, &a, 1) }?.i32(); // _CREATE_MARKER
+    (made != 0).then_some(made)
+}
+
+/// Takes a marker away again.
+pub fn remove_marker(g: &Game<'_>, marker: i32) {
+    let mut a = Args::new();
+    a.i32(marker);
+    let _ = call(g, 0xAD5D_E3C4_D6CD_6A2C, &a); // _REMOVE_MARKER
 }

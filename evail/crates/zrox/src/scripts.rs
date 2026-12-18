@@ -49,6 +49,12 @@ impl Script<'_> {
         unsafe { raw::run_as(&self.t, f) }
     }
 
+    /// Whether the script can own what commands create (markers and the like). Such a command run
+    /// for a script without this, or outside [`Script::run_as`], crashes the game.
+    pub fn can_own(&self) -> bool {
+        raw::has_store(&self.t)
+    }
+
     /// Whether the script still runs.
     pub fn is_running(&self) -> bool {
         raw::statics_len(&self.t).is_some()

@@ -1,12 +1,13 @@
-# Evail Speedometer
+# Evail's DriveHUD
 
-![Evail Speedometer](images/banner-speedometer.jpg)
+![Evail's DriveHUD](images/banner-speedometer.jpg)
 
-**Evail Speedometer** gives vehicles in GTA VI on PC a speedometer for each kind of vehicle, a
-key panel for their functions and a small settings menu of its own (F4). It is built into
+**Evail's DriveHUD** (formerly **Evail's Speedometer**) is a speedometer and GPS HUD mod for GTA VI on PC:
+a speedometer in four styles, your GPS route next to it and out in the world, a key panel for the
+vehicle's functions and a small settings menu of its own (F4). It is built into
 [vodka](https://github.com/skuza-oss/vodka) v0.7.7.
 
-It is not a mod menu: no spawning and no cheats, only the speedometer and the vehicle's own functions.
+It is not a mod menu: no spawning and no cheats, only what you see while driving and the vehicle's own functions.
 
 ![Looks like the minimap, by day and by night](images/gallery-1-speedometer.jpg)
 
@@ -22,6 +23,14 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
 
 - **Speedometer** while you're in a vehicle: a dial for each kind of vehicle
   (car, motorcycle, bicycle, boat, plane, helicopter ...), with gear and RPM in cars.
+- **Four styles**: *Standard* (a dial), *Minimal* (the numbers and the lamps that are on),
+  *Dashboard* (two round dials, speed and RPM, with the lamps between them) and *Windshield* (no box,
+  only light on the glass).
+- **Your GPS route**, in the colour it has on the map:
+  - *Route in HUD* (on from the start): the next turn, how far it is, and how far is left to the goal.
+  - *Route in world* (off from the start): a row of big arrows at every turn, as in the game's
+    own races: it starts at the edge of the road you come in on and sweeps round the corner. A pin
+    stands up in the air at the goal. The faster you drive, the earlier the arrows come up.
 - **Looks like the game's own minimap**: the same frosted glass, corners and light frame, with the
   map's light colours by day and its dark ones by night.
 - **Never in the way of the game's own choices**: when the game shows something in that corner
@@ -31,6 +40,8 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
 - **Readable in races**: while a race shows its lap, place and time in the lower right corner, the
   speedometer stands whole right above them, and goes back down after the race.
 - **Hidden in cutscenes**, with the key panel, and back when the cutscene is over.
+- **Hidden in first person**, where the vehicle has a dashboard of its own. You can turn this off.
+- **Clean screen**: hides everything the mod draws, for pictures and video. Give it your own key with Tab.
 - **km/h or mph**.
 - **Where and how big**: lower right (the default), lower middle or right middle, at 80, 100, 125
   or 150 %. It scales with the screen height, so it fits 1080p, 1440p, 4K and ultrawide alike.
@@ -41,9 +52,13 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
   no room above). On a controller: hold the **right stick** in and press **d-pad down**.
   - Speedometer on or off
   - Key panel on or off
+  - Style: Standard, Minimal, Dashboard or Windshield
   - Units: km/h or mph
   - Position: lower right, lower middle or right middle
   - Size: small, normal, large or extra large
+  - Hide in first person
+  - Route in HUD, Route in world
+  - Clean screen
   - The seven vehicle functions: Enter switches one, **Tab** gives it your own key
   - Your choices are kept for the next time you start the game, in `mods\evail-speedometer\store.txt` next to `game_scarlett_master.exe`
 - **Your own keys**: go to a function's row, press **Tab**, then the key. The keys are kept in
@@ -58,7 +73,7 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
 
 ## Before you start
 
-- This works only in **vodka v0.7.7** with the `vodka.exe` from this repository (the download or your own build). The patch in `vodka/` changes vodka's own code to load the speedometer and draw it, so it does not work in other ports or other vodka versions as it is.
+- This works only in **vodka v0.7.7** with the `vodka.exe` from this repository (the download or your own build). The patch in `vodka/` changes vodka's own code to load DriveHUD and draw it, so it does not work in other ports or other vodka versions as it is.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository. `evail.bin` is made on your PC from your own `game_scarlett_master.exe` and holds a few bytes of it, so don't share it.
 
@@ -80,11 +95,11 @@ The download has no game files and no `evail.bin`: `evail-pack.exe` makes it on 
    ```powershell
    .\build.ps1 -Game "D:\path\to\game_scarlett_master.exe"
    ```
-   It clones vodka v0.7.7, applies the patch, builds `vodka.exe`, builds the speedometer and makes `evail.bin`. It takes 10 to 30 minutes and about 15 GB of free space.
+   It clones vodka v0.7.7, applies the patch, builds `vodka.exe`, builds DriveHUD and makes `evail.bin`. It takes 10 to 30 minutes and about 15 GB of free space.
 4. Copy `out\vodka.exe` and `out\evail.bin` next to the `vodka.exe` of your vodka install. Keep a copy of the original `vodka.exe`.
 5. Start vodka as usual and get in a vehicle. **F4** opens the menu (on a controller: right stick held in + d-pad down).
 
-Updating from an older version? Replace both files: `vodka.exe` and `evail.bin` (make a new one).
+Updating from an older version, also from Evail Speedometer? Replace both files: `vodka.exe` and `evail.bin` (make a new one). Your settings and keys are kept.
 
 To remove it, put the original `vodka.exe` back and delete `evail.bin`. To start once without it, set `LARP_EVAIL=0`.
 
@@ -111,9 +126,11 @@ the keyboard nor the controller.
 
 ## Credits
 
-- **Z-ROX 0.2.7** (GPL-3.0-or-later): the mod runtime the speedometer runs on (`evail/`).
+- **Z-ROX 0.2.7** (GPL-3.0-or-later): the mod runtime DriveHUD runs on (`evail/`).
 - **vodka** by skuza (GPL-3.0), a fork of **larp**: the port this builds on.
 - **[CptnTrainer](https://github.com/CptnMathh/CptnTrainer)** by CptnMathh (GPL-3.0-or-later): the vehicle list and the way the game's commands are called.
+- **[GPS Heads-Up Display](https://github.com/garuspl/gta6-gps-hud)** by garuspl, a mod for VISE that had the route as arrows on the road first: which of the game's own markers they are, and where the route lies in memory, were learned from it. No code from it is used here.
+- **[MKTrainerVI](https://github.com/mikakod/MKTrainerVI)** by mikakod (GPL-3.0): how the game is asked whether the player is in first person.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak, which Z-ROX was built with.
 
 ## License

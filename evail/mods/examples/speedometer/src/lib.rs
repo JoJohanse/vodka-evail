@@ -16,6 +16,7 @@ extern crate alloc;
 mod functions;
 mod gauge;
 mod natives;
+mod route;
 mod vehicle_kinds;
 
 use alloc::vec::Vec;
@@ -33,6 +34,16 @@ static MPH: AtomicBool = AtomicBool::new(false);
 /// Where the gauge and the menu sit, and how big they are: indexes into [`PLACES`] and [`SIZES`].
 static PLACE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(1);
+/// How the gauge looks (2026-12-18): an index into [`STYLES`].
+static STYLE: AtomicUsize = AtomicUsize::new(0);
+/// The gauge is hidden in first person, where the vehicle's own dashboard shows (2026-12-18).
+static HIDE_FIRST_PERSON: AtomicBool = AtomicBool::new(true);
+/// The GPS route: directions above the gauge, and big arrows at the turns with a pin at the goal.
+static ROUTE_HUD: AtomicBool = AtomicBool::new(true);
+static ROUTE_ROAD: AtomicBool = AtomicBool::new(false);
+/// Everything this mod draws is hidden (the Clean screen row, for pictures and videos). Not kept
+/// across starts, so nobody wonders where the gauge went.
+static CLEAN: AtomicBool = AtomicBool::new(false);
 
 /// The Position row's places, as the host knows them, and their names.
 const PLACES: [(u32, &str); 3] = [
@@ -43,13 +54,26 @@ const PLACES: [(u32, &str); 3] = [
 /// The Size row's sizes in percent, and their names.
 const SIZES: [(u32, &str); 4] = [(80, "Small"), (100, "Normal"), (125, "Large"), (150, "Extra large")];
 
+/// The Style row's styles, as the host knows them, and their names.
+const STYLES: [(u32, &str); 4] = [
+    (zrox::speedo::STANDARD, "Standard"),
+    (zrox::speedo::MINIMAL, "Minimal"),
+    (zrox::speedo::DASHBOARD, "Dashboard"),
+    (zrox::speedo::WINDSHIELD, "Windshield"),
+];
+
 const MAIN: u32 = 0;
 const ROW_SPEEDO: usize = 0;
 const ROW_KEYS: usize = 1;
-const ROW_UNITS: usize = 2;
-const ROW_PLACE: usize = 3;
-const ROW_SIZE: usize = 4;
-const FIRST_FUNCTION: usize = 5;
+const ROW_STYLE: usize = 2;
+const ROW_UNITS: usize = 3;
+const ROW_PLACE: usize = 4;
+const ROW_SIZE: usize = 5;
+const ROW_FIRST_PERSON: usize = 6;
+const ROW_ROUTE_HUD: usize = 7;
+const ROW_ROUTE_ROAD: usize = 8;
+const ROW_CLEAN: usize = 9;
+const FIRST_FUNCTION: usize = 10;
 
 /// The vehicle functions, in row order: the row's label (the host's key panel finds a function's
 /// key by it), what it does, and its bit in `functions.rs`.
@@ -81,19 +105,41 @@ fn register(m: &mut Mod) {
         let size = store.get_i64("size").and_then(|s| SIZES.iter().position(|&(pct, _)| i64::from(pct) == s)).unwrap_or(1);
         PLACE.store(place, Relaxed);
         SIZE.store(size, Relaxed);
+        let style = store.get_i64("style").and_then(|s| STYLES.iter().position(|&(id, _)| i64::from(id) == s)).unwrap_or(0);
+        STYLE.store(style, Relaxed);
+        HIDE_FIRST_PERSON.store(store.get_bool("hide_in_first_person").unwrap_or(true), Relaxed);
+        ROUTE_HUD.store(store.get_bool("route_in_hud").unwrap_or(true), Relaxed);
+        ROUTE_ROAD.store(store.get_bool("route_on_road").unwrap_or(false), Relaxed);
         send_layout();
         zrox::log!(
-            "speedometer: {}, key panel: {}, {}, {}, {}",
+            "hide in first person: {}, route in HUD: {}, route in world: {}",
+            on_off(HIDE_FIRST_PERSON.load(Relaxed)),
+            on_off(ROUTE_HUD.load(Relaxed)),
+            on_off(ROUTE_ROAD.load(Relaxed))
+        );
+        zrox::log!(
+            "speedometer: {}, key panel: {}, {}, {}, {}, {}",
             on_off(SPEEDO_ON.load(Relaxed)),
             on_off(KEYS_ON.load(Relaxed)),
+            STYLES[style].1,
             if MPH.load(Relaxed) { "mph" } else { "km/h" },
             PLACES[place].1,
             SIZES[size].1
         );
         // As often as the game lets it: the gear and the revs change fast.
         let mut gauge = gauge::State::default();
+        let mut route = route::State::default();
         g.every(1, move |g| {
-            if gauge::step(g, &mut gauge, SPEEDO_ON.load(Relaxed), KEYS_ON.load(Relaxed), MPH.load(Relaxed)).is_err() {
+            let clean = CLEAN.load(Relaxed);
+            let show = gauge::Show {
+                on: SPEEDO_ON.load(Relaxed) && !clean,
+                keys: KEYS_ON.load(Relaxed),
+                mph: MPH.load(Relaxed),
+                lamps: STYLE.load(Relaxed) != 0,
+                hide_in_first_person: HIDE_FIRST_PERSON.load(Relaxed),
+            };
+            route::step(g, &mut route, &mut gauge, show.on && ROUTE_HUD.load(Relaxed), ROUTE_ROAD.load(Relaxed) && !clean);
+            if gauge::step(g, &mut gauge, &show).is_err() {
                 zrox::speedo::show(None);
             }
             Ok(Flow::Continue)
@@ -111,6 +157,8 @@ fn send_layout() {
     let (place, _) = PLACES[PLACE.load(Relaxed) % PLACES.len()];
     let (percent, _) = SIZES[SIZE.load(Relaxed) % SIZES.len()];
     zrox::speedo::layout(place, percent);
+    zrox::speedo::style(STYLES[STYLE.load(Relaxed) % STYLES.len()].0);
+    zrox::speedo::route_strip(ROUTE_HUD.load(Relaxed));
 }
 
 /// The menu's one page.
@@ -120,6 +168,9 @@ fn rows() -> Vec<Row> {
             .description("A gauge made for what you drive: cars by class, motorcycles, bicycles, boats, jet skis, helicopters and planes. Hidden on foot and in cutscenes."),
         Row::toggle("Key panel", KEYS_ON.load(Relaxed))
             .description("Your keys for the vehicle's functions above the speedometer, each lit while it is on."),
+        Row::action("Style")
+            .detail(STYLES[STYLE.load(Relaxed) % STYLES.len()].1)
+            .description("Standard: a dial for what you drive. Minimal: the numbers and the lamps that are on. Dashboard: speed and revs side by side like a real car, an instrument panel in aircraft. Windshield: numbers on the screen without a box."),
         Row::action("Units")
             .detail(if MPH.load(Relaxed) { "mph" } else { "km/h" })
             .description("The speed in km/h or mph. Boats and aircraft show knots too."),
@@ -129,6 +180,14 @@ fn rows() -> Vec<Row> {
         Row::action("Size")
             .detail(SIZES[SIZE.load(Relaxed) % SIZES.len()].1)
             .description("How big the speedometer and this menu are: small, normal, large or extra large."),
+        Row::toggle("Hide in first person", HIDE_FIRST_PERSON.load(Relaxed))
+            .description("Hides the speedometer in first person, where the vehicle's own dashboard shows."),
+        Row::toggle("Route in HUD", ROUTE_HUD.load(Relaxed))
+            .description("The next turn and the distance left above the speedometer, in the route's colour on the map."),
+        Row::toggle("Route in world", ROUTE_ROAD.load(Relaxed))
+            .description("Big arrows round every turn and a pin at the goal, in the route's colour on the map. They come up earlier the faster you drive."),
+        Row::toggle("Clean screen", CLEAN.load(Relaxed))
+            .description("Hides everything this mod shows, for pictures and videos. Press it again to bring it back. Tab: give it a key."),
     ];
     for (label, what, _) in FUNCTIONS {
         rows.push(Row::action(label).description(alloc::format!("{what} Tab: change its key.")));
@@ -140,7 +199,7 @@ struct SpeedoMenu;
 
 impl MenuHandler for SpeedoMenu {
     fn open(&mut self, _g: &Game<'_>) -> Result<Page> {
-        Ok(Page::new(MAIN, "Speedometer", rows()))
+        Ok(Page::new(MAIN, "Evail's DriveHUD", rows()))
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
@@ -166,6 +225,40 @@ impl MenuHandler for SpeedoMenu {
                     page.set_rows(rows());
                 }
                 zrox::log!("units: {}", if mph { "mph" } else { "km/h" });
+            }
+            Event::Selected { page: MAIN, row: ROW_STYLE } => {
+                let style = (STYLE.load(Relaxed) + 1) % STYLES.len();
+                STYLE.store(style, Relaxed);
+                g.store().set("style", STYLES[style].0)?;
+                send_layout();
+                if let Some(page) = menu.page_mut() {
+                    page.set_rows(rows());
+                }
+                zrox::log!("style: {}", STYLES[style].1);
+            }
+            Event::Toggled { page: MAIN, row: ROW_FIRST_PERSON, on } => {
+                HIDE_FIRST_PERSON.store(on, Relaxed);
+                g.store().set("hide_in_first_person", on)?;
+                zrox::log!("hide in first person: {}", on_off(on));
+            }
+            Event::Toggled { page: MAIN, row: ROW_ROUTE_HUD, on } => {
+                ROUTE_HUD.store(on, Relaxed);
+                g.store().set("route_in_hud", on)?;
+                send_layout();
+                zrox::log!("route in HUD: {}", on_off(on));
+            }
+            Event::Toggled { page: MAIN, row: ROW_ROUTE_ROAD, on } => {
+                ROUTE_ROAD.store(on, Relaxed);
+                g.store().set("route_on_road", on)?;
+                zrox::log!("route in world: {}", on_off(on));
+            }
+            Event::Toggled { page: MAIN, row: ROW_CLEAN, on } => {
+                // No notice: it would be on the picture.
+                CLEAN.store(on, Relaxed);
+                if on {
+                    zrox::speedo::show(None);
+                }
+                zrox::log!("clean screen: {}", on_off(on));
             }
             Event::Selected { page: MAIN, row: ROW_PLACE } => {
                 let place = (PLACE.load(Relaxed) + 1) % PLACES.len();

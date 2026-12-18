@@ -889,6 +889,35 @@ site!(
     /// `WaypointMgr* Waypoint_GetMgr()`: `mov rax, [rip+X]; ret`, X = [`WAYPOINT_MGR`].
     WAYPOINT_MGR_READ, 0x00D8_A760, [0x48 0x8b 0x05 0x01 0x1b 0x77 0x06 0xc3]);
 pub const WAYPOINT_MGR: u32 = 0x074F_C268;
+site!(
+    /// `mov rdx, [rip+X]; mov rax, rcx; mov [rax], rdx; ret`, X = [`GPS_MGR`]: hands out the
+    /// manager of the map's GPS routes.
+    GPS_MGR_READ, 0x0093_6F40, [0x48 0x8b 0x15 0x41 0x0f 0x29 0x07 0x48 0x89 0xc8 0x48 0x89 0x10 0xc3]);
+pub const GPS_MGR: u32 = 0x07BC_7E88;
+/// The GPS routes the map draws (2026-12-18, read out of the code of build 1.0.2.1).
+pub mod gps {
+    /// In the manager: a pointer to the slots.
+    pub const SLOTS: usize = 0x30;
+    /// Slot 0 is the route to the player's own waypoint, 1 to 3 are the missions'; the map shows
+    /// the first one in use.
+    pub const SLOT_COUNT: usize = 4;
+    pub const SLOT_SIZE: usize = 0x2_FB90;
+    /// In a slot: how many points (i32, at most [`MAX_POINTS`]) and the points (x, y, z, w).
+    pub const COUNT: usize = 0x10;
+    pub const MAX_POINTS: i32 = 0x9FF;
+    pub const POINTS: usize = 0xA0;
+    pub const POINT_SIZE: usize = 16;
+    /// A byte, not 0 while the slot is in use.
+    pub const IN_USE: usize = 0x2_F990;
+    /// The hash of the route's colour name ([`COLOR_WAYPOINT`], [`COLOR_OBJECTIVE`] or another).
+    pub const COLOR: usize = 0x2_F9B0;
+    /// A byte, not 0 while the map shows the route.
+    pub const ON_MAP: usize = 0x2_FA49;
+    /// The point the player is at (i32).
+    pub const PLAYER_AT: usize = 0x2_FA7C;
+    pub const COLOR_WAYPOINT: u32 = 0x2799_C363;
+    pub const COLOR_OBJECTIVE: u32 = 0x0490_DEB3;
+}
 pub mod waypoint {
     /// Slot 0 (the player's map waypoint): blip pointer (0 = none), "set" flag, world x and y.
     pub const BLIP: usize = 0x08;
@@ -1763,6 +1792,11 @@ site!(
     /// [rax+1478h]`: the running script's VM context sits at [`TLS_SCRIPT_CONTEXT`] in the
     /// executable's TLS block (null outside a script); its thread at context +8.
     CURRENT_SCRIPT_READ, 0x04F6_1F00, [0x65 0x48 0x8b 0x04 0x25 0x58 0x00 0x00 0x00 0x48 0x8b 0x00 0x48 0x8b 0x90 0x78 0x14 0x00 0x00 0x31 0xc0 0x48 0x85 0xd2]);
+site!(
+    /// The running script's store of what it has created (markers and the like): the thread by
+    /// [`CURRENT_SCRIPT_READ`], then `mov rax, [rax+378h]` ([`script_thread::RESOURCES`]). Null
+    /// without a running script, which the commands that create things do not check.
+    SCRIPT_RESOURCES_READ, 0x00A5_4D90, [0x56 0x48 0x83 0xec 0x30 0x48 0x8d 0x74 0x24 0x2c 0x48 0x89 0xf1 0xe8 0xde 0xd0 0x50 0x04 0x8b 0x0e 0xe8 0x87 0xd1 0x50 0x04 0x48 0x85 0xc0 0x74 0x0d 0x48 0x8b 0x80 0x78 0x03 0x00 0x00]);
 /// Offset of the current script's VM context in the executable's TLS block.
 pub const TLS_SCRIPT_CONTEXT: usize = 0x1478;
 site!(
@@ -1799,6 +1833,8 @@ pub mod script_context {
 pub mod script_thread {
     /// `*const Program`.
     pub const PROGRAM: usize = 624;
+    /// The store of what the script has created ([`super::SCRIPT_RESOURCES_READ`]); can be null.
+    pub const RESOURCES: usize = 0x378;
     /// `*mut VmContext`: the thread's VM context (context +8 points back at the thread).
     pub const CONTEXT: usize = 904;
     pub const CONTEXT_THREAD: usize = 8;
@@ -3151,6 +3187,7 @@ pub const SUPPORTED: Build = Build {
         WEATHER_CLEAR_PERSIST,
         TIME_SCALE_SET,
         WAYPOINT_MGR_READ,
+        GPS_MGR_READ,
         GROUND_Z,
         HEIGHTMAP_HEIGHT,
         VEHICLE_DELETE,
@@ -3623,6 +3660,7 @@ pub const SUPPORTED: Build = Build {
         GET_INTERIOR_FROM_ENTITY.handler,
         GET_INTERIOR_FROM_ENTITY.id,
         CURRENT_SCRIPT_READ,
+        SCRIPT_RESOURCES_READ,
         PUSH_SCRIPT_CONTEXT,
         POP_SCRIPT_CONTEXT,
         JOB_CHANNEL_ENTER,

@@ -515,6 +515,16 @@ impl<'r> Game<'r> {
         self.state.borrow().world.time_scale
     }
 
+    /// The GPS route on the map, if there is one (crate::route works with it).
+    pub fn gps_route(&self) -> Option<engine::GpsRoute> {
+        engine::gps_route()
+    }
+
+    /// The ground below `from`, where its collision is loaded.
+    pub fn ground_below(&self, from: Vec3) -> Option<f32> {
+        from.is_finite().then(|| engine::ground_z(from)).flatten()
+    }
+
     /// The player's map waypoint (x, y), if one is set.
     pub fn waypoint(&self) -> Option<(f32, f32)> {
         engine::waypoint()
