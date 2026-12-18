@@ -112,6 +112,10 @@ $ErrorActionPreference = 'Stop'
 if ($applied) {
     'patch already applied'
 } else {
+    # A build folder with an older patch on it (an update): back to the tag first. build\ is this
+    # script's own, so nothing of yours is in it.
+    Run 'git checkout' { git -C $vodka checkout -q -- . }
+    Run 'git clean' { git -C $vodka clean -fdq }
     Run 'git apply' { git -C $vodka apply --whitespace=nowarn $patch }
     'patch applied'
 }
