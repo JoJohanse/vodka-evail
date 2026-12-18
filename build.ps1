@@ -197,7 +197,7 @@ exit /b 1
 '@
     [IO.File]::WriteAllText((Join-Path $dir 'make-evail-bin.cmd'), ($cmd.Replace("`r`n", "`n").Replace("`n", "`r`n")))
     $txt = @"
-Evail's DriveHUD $Version for vodka $VodkaTag (formerly Evail's Speedometer)
+Evail's DriveHUD $Version for vodka $VodkaTag (formerly Evail Speedometer)
 A speedometer in four styles, your GPS route, a key panel and a small F4 menu.
 
 INSTALL
