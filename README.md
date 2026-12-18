@@ -9,6 +9,8 @@ vehicle's functions and a small settings menu of its own (F4). It is built into
 
 It is not a mod menu: no spawning and no cheats, only what you see while driving and the vehicle's own functions.
 
+![Four styles](images/gallery-7-styles.jpg)
+
 ![Looks like the minimap, by day and by night](images/gallery-1-speedometer.jpg)
 
 ![Your GPS route, out in the world](images/gallery-6-route.jpg)
