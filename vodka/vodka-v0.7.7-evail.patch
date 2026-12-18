@@ -4353,10 +4353,10 @@ index 9d95713..c7bfe46 100644
          let pad_pressed = pad.is_some_and(|p| p.pressed());
 diff --git a/crates/larp-hle/src/modules/gameinput/evail.rs b/crates/larp-hle/src/modules/gameinput/evail.rs
 new file mode 100644
-index 0000000..865561f
+index 0000000..7943f4a
 --- /dev/null
 +++ b/crates/larp-hle/src/modules/gameinput/evail.rs
-@@ -0,0 +1,1233 @@
+@@ -0,0 +1,1279 @@
 +//! Evail, the mod menu (added 2026-12-06; into vodka v0.6.3 on 2026-12-12, from the
 +//! Grimmzy 2.0 port, which also reads bindings.ini): the Z-ROX 0.2.7 trainer (GPL-3.0-or-later,
 +//! as larp), its menu drawn by larp in Darner's look at the left of the picture.
@@ -4367,7 +4367,8 @@ index 0000000..865561f
 +//! detour on the title's pad-input function, as the Z-ROX injector does in a running game. Then
 +//! it makes the page the trainer looks for (`0x5A52_4F58_0000`, version 2: the host draws).
 +//!
-+//! Each input poll [`input`] gives the trainer F4 (open and close) and, while its menu is open,
++//! Each input poll [`input`] gives the trainer its menu key (F4, or the `Menu key = ...` line of
++//! `evail-keys.ini`, since 2026-12-18: open and close) and, while its menu is open,
 +//! the arrows, Enter, Escape, Backspace, letters and digits, and the pad's d-pad, A, B and
 +//! shoulders; the title then gets pads at rest and no keys. Tab on a row asks for a key that
 +//! runs that row from then on with the menu closed (the title does not get that key; a key the
@@ -4379,7 +4380,7 @@ index 0000000..865561f
 +use std::collections::VecDeque;
 +use std::ffi::c_void;
 +use std::path::PathBuf;
-+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 +use std::sync::{Mutex, OnceLock, PoisonError};
 +use std::time::{Duration, Instant};
 +
@@ -4462,6 +4463,13 @@ index 0000000..865561f
 +static ON: AtomicBool = AtomicBool::new(false);
 +/// The play folder's `evail-keys.ini` (or its older `evail-taster.ini`).
 +static KEYS_FILE: OnceLock<PathBuf> = OnceLock::new();
++/// The key that opens and closes the menu (2026-12-18, GitHub issue #4: F4 also opens another
++/// mod's panel): F4, or the one the `Menu key = ...` line of `evail-keys.ini` names.
++static MENU_KEY: AtomicU8 = AtomicU8::new(F4);
++
++fn menu_vk() -> u8 {
++    MENU_KEY.load(Ordering::Relaxed)
++}
 +
 +fn word(offset: usize) -> &'static AtomicU32 {
 +    // SAFETY: only called with `ON` set: the page is committed read-write for the life of the
@@ -4537,7 +4545,8 @@ index 0000000..865561f
 +    let _ = KEYS_FILE.set(keys_file.clone());
 +    let bound = load_keys(&keys_file);
 +    tracing::info!(
-+        "evail: the trainer at title+{rva:#x}; F4 opens the menu; {} key(s) from {}",
++        "evail: the trainer at title+{rva:#x}; {} opens the menu; {} key(s) from {}",
++        key_name(menu_vk()),
 +        bound.len(),
 +        keys_file.display()
 +    );
@@ -4860,13 +4869,28 @@ index 0000000..865561f
 +const ESC: u8 = 0x1B;
 +const BACKSPACE: u8 = 0x08;
 +const DELETE: u8 = 0x2E;
-+/// Keys the menu itself or larp uses, which no row can have.
-+const RESERVED: [u8; 26] = [
-+    F4, 0x71, 0x76, 0x77, 0x78, 0x79, // F4, F2 (Grimmzy: frees the mouse), F7 and F8 (diagnostics), F9 (panel), F10 (larp's menu)
++/// Keys the menu itself or larp uses, which no row can have (nor the menu key, [`reserved`]).
++const RESERVED: [u8; 25] = [
++    0x71, 0x76, 0x77, 0x78, 0x79, // F2 (Grimmzy: frees the mouse), F7 and F8 (diagnostics), F9 (panel), F10 (larp's menu)
 +    TAB, ENTER, ESC, BACKSPACE, DELETE, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, // the menu's
 +    0xBB, 0x6B, 0xBD, 0x6D, // + and - (mouse speed)
 +    0x10, 0x11, 0x12, 0x5B, 0x5C, // Shift, Ctrl, Alt, the Windows keys
 +];
++/// Whether a row can't have `vk`: the menu key, or one of [`RESERVED`].
++fn reserved(vk: u8) -> bool {
++    vk == menu_vk() || RESERVED.contains(&vk)
++}
++
++/// The name of the key file's line for the menu key.
++const MENU_KEY_LINE: &str = "Menu key";
++
++/// For a `Menu key = ...` line: the key it names, or `Some(None)` when the menu can't have that
++/// one (one of [`RESERVED`]). `None` for any other line.
++fn menu_key_line(line: &str) -> Option<Option<u8>> {
++    let (name, key) = line.split_once('=')?;
++    name.trim().eq_ignore_ascii_case(MENU_KEY_LINE).then(|| parse_key(key).filter(|vk| !RESERVED.contains(vk)))
++}
++
 +/// Keys the menu takes while open (the trainer's `Input::from_key`), repeated while held.
 +const REPEATS: [u8; 4] = [0x26, 0x28, 0x21, 0x22];
 +
@@ -4946,8 +4970,10 @@ index 0000000..865561f
 +}
 +
 +const FILE_HEAD: &str = "\
-+# Evail: keys for menu rows (F4 opens the menu).
-+# Set them in the game: F4, go to a row, press Tab and then the key you want.
++# Evail: the key that opens the menu, and keys for menu rows.
++# Menu key: opens and closes the menu. If another mod uses that key too, put another
++# key there (such as F3) and start the game again.
++# Keys for rows: open the menu, go to a row, press Tab and then the key you want.
 +# Tab and then Backspace removes the key. You can also write them here:
 +#   KEY = Page > Row   (the speedometer's menu: KEY = Row)
 +";
@@ -4956,13 +4982,21 @@ index 0000000..865561f
 +fn load_keys(file: &PathBuf) -> Vec<(u8, String)> {
 +    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
 +    let mut out: Vec<(u8, String)> = Vec::new();
++    // The menu key first, so that no row takes it.
++    for (i, line) in text.lines().enumerate() {
++        match menu_key_line(line) {
++            Some(Some(vk)) => MENU_KEY.store(vk, Ordering::Relaxed),
++            Some(None) => tracing::warn!("evail: {} line {}: the menu can't have that key, it stays on F4", file.display(), i + 1),
++            None => {}
++        }
++    }
 +    for (i, line) in text.lines().enumerate() {
 +        let line = line.trim();
-+        if line.is_empty() || line.starts_with('#') {
++        if line.is_empty() || line.starts_with('#') || menu_key_line(line).is_some() {
 +            continue;
 +        }
 +        let Some((key, path)) = line.split_once('=') else { continue };
-+        let Some(vk) = parse_key(key).filter(|vk| !RESERVED.contains(vk)) else {
++        let Some(vk) = parse_key(key).filter(|vk| !reserved(*vk)) else {
 +            tracing::warn!("evail: {} line {}: no key {:?} for a row", file.display(), i + 1, key.trim());
 +            continue;
 +        };
@@ -4979,6 +5013,7 @@ index 0000000..865561f
 +fn save_keys(keys: &[(u8, String)]) -> bool {
 +    let Some(file) = KEYS_FILE.get() else { return false };
 +    let mut text = FILE_HEAD.to_owned();
++    text.push_str(&format!("{MENU_KEY_LINE} = {}\n", key_name(menu_vk())));
 +    for (vk, path) in keys {
 +        text.push_str(&format!("{} = {}\n", key_name(*vk), path.replace(SEP, " > ")));
 +    }
@@ -5095,6 +5130,7 @@ index 0000000..865561f
 +    let mut blocked = given.is_none();
 +    let mut pad = given.unwrap_or_default();
 +    let now = Instant::now();
++    let menu = menu_vk();
 +    let mut s = lock();
 +    let beat = word(HEARTBEAT).load(Ordering::Acquire);
 +    if beat != s.beat || s.beat_at.is_none() && beat != 0 {
@@ -5151,14 +5187,14 @@ index 0000000..865561f
 +    } else if keys.iter().any(|k| pressed.contains(&k.virtual_key)) {
 +        s.pad_used = false;
 +    }
-+    if (pressed.contains(&F4) || chord) && alive {
++    if (pressed.contains(&menu) || chord) && alive {
 +        push(INPUT_TOGGLE << 16);
 +        s.binding = None;
 +    }
-+    keys.retain(|k| k.virtual_key != F4);
++    keys.retain(|k| k.virtual_key != menu);
 +
 +    if open {
-+        for &vk in pressed.iter().filter(|&&vk| vk != F4 && !(chord && vk == 0x28)) {
++        for &vk in pressed.iter().filter(|&&vk| vk != menu && !(chord && vk == 0x28)) {
 +            menu_key(&mut s, vk, shift, now);
 +        }
 +        // Up, Down, Page Up and Page Down repeat while held.
@@ -5428,7 +5464,7 @@ index 0000000..865561f
 +                };
 +                s.note = Some((text, now + NOTE_FOR));
 +            }
-+            _ if RESERVED.contains(&vk) => {
++            _ if reserved(vk) => {
 +                s.note = Some((format!("The menu uses {} - pick another key", key_name(vk)), now + Duration::from_secs(60)));
 +            }
 +            _ => {
@@ -5497,7 +5533,7 @@ index 0000000..865561f
 +        (Some(_), None) => vec![pair("Esc", "cancel"), pair("Bksp", "remove key")],
 +        // Worked from a pad (2026-12-15): its buttons; a key is set from the keyboard.
 +        (None, _) if s.pad_used => vec![pair("A", "select"), pair("B", "close")],
-+        (None, _) => vec![pair("Enter", "select"), pair("Tab", "set key"), pair("F4", "close")],
++        (None, _) => vec![pair("Enter", "select"), pair("Tab", "set key"), pair(&key_name(menu_vk()), "close")],
 +    }
 +}
 +
@@ -5533,7 +5569,7 @@ index 0000000..865561f
 +        ),
 +        None => (
 +            s.note.as_ref().map(|(t, _)| t.clone()).unwrap_or_default(),
-+            "Enter select · Esc back · Tab set key · F4 close".to_owned(),
++            format!("Enter select · Esc back · Tab set key · {} close", key_name(menu_vk())),
 +        ),
 +    };
 +    ListMenu {
@@ -5588,6 +5624,16 @@ index 0000000..865561f
 +        }
 +        assert_eq!(parse_key("0xC0"), Some(0xC0));
 +        assert_eq!(parse_key("f4"), Some(F4));
++    }
++
++    #[test]
++    fn the_menu_key_line() {
++        assert_eq!(menu_key_line("Menu key = F3"), Some(Some(0x72)));
++        assert_eq!(menu_key_line("  menu KEY=f4 "), Some(Some(F4)));
++        assert_eq!(menu_key_line("Menu key = Enter"), Some(None), "the menu's own keys");
++        assert_eq!(menu_key_line("Menu key = F10"), Some(None), "vodka's menu");
++        assert_eq!(menu_key_line("3 = Windows"), None);
++        assert_eq!(menu_key_line("Menu"), None);
 +    }
 +}
 diff --git a/crates/larp-hle/src/modules/gameinput/mnk.rs b/crates/larp-hle/src/modules/gameinput/mnk.rs

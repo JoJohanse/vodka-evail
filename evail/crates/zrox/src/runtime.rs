@@ -539,6 +539,9 @@ impl Runtime {
             // open; its presses and its hotkeys arrive through the shared page.
             let host = page.filter(|&p| pad_share::host_draws(p));
             if let Some(p) = host {
+                // The host owns the menu key (vodka lets a player pick another than F4, 2026-12-18):
+                // only its toggle opens the menu, not the key the game's keyboard table shows.
+                fired.retain(|&i| i != mr.index);
                 pad_share::set_open(p, open);
                 for entry in pad_share::take_inputs(p) {
                     match entry >> 16 {

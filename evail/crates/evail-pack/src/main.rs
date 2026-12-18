@@ -38,10 +38,25 @@ fn main() {
     }
 }
 
+/// The game file: `game` itself, or the game_scarlett_master.exe in it when `game` is a folder
+/// (2026-12-18, GitHub issue #3: the game's folder gave only "Access is denied").
+fn game_file(game: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    const NAME: &str = "game_scarlett_master.exe";
+    if !game.is_dir() {
+        return Ok(game.to_path_buf());
+    }
+    let file = game.join(NAME);
+    if file.is_file() {
+        return Ok(file);
+    }
+    Err(format!("{} is a folder without {NAME} in it: give the {NAME} from your own game dump (build 1.0.2.1), or the folder it is in", game.display()))
+}
+
 fn run(game: &str, out: &str) -> Result<String, String> {
     let dll = zrox_patch::easy::default_mod().ok_or("this evail-pack carries no trainer (build the trainer first)")?;
     let config = zrox_patch::config_text(&zrox_patch::easy::default_config()?).map_err(|e| e.0)?;
-    let exe = std::fs::read(game).map_err(|e| format!("cannot read {game}: {e}"))?;
+    let game = game_file(std::path::Path::new(game))?;
+    let exe = std::fs::read(&game).map_err(|e| format!("cannot read {}: {e}", game.display()))?;
     let pe = Pe::parse(&exe).map_err(|e| e.0)?;
     let end = pe.size_of_image.next_multiple_of(0x1_0000);
     let mut file = b"EVAILPK1".to_vec();
@@ -82,4 +97,21 @@ fn run(game: &str, out: &str) -> Result<String, String> {
     }
     std::fs::write(out, &file).map_err(|e| format!("cannot write {out}: {e}"))?;
     Ok(format!("wrote {out}: {} bytes, the trainer linked at {}", file.len(), sizes.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::game_file;
+
+    #[test]
+    fn a_folder_means_the_game_file_in_it() {
+        let dir = std::env::temp_dir().join(format!("evail-pack-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(game_file(&dir).unwrap_err().contains("without game_scarlett_master.exe"));
+        let exe = dir.join("game_scarlett_master.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        assert_eq!(game_file(&dir).unwrap(), exe);
+        assert_eq!(game_file(&exe).unwrap(), exe, "a file stays itself");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

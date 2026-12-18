@@ -48,6 +48,8 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
   - Your choices are kept for the next time you start the game, in `mods\evail-speedometer\store.txt` next to `game_scarlett_master.exe`
 - **Your own keys**: go to a function's row, press **Tab**, then the key. The keys are kept in
   `evail-keys.ini`, next to vodka's `bindings.ini`.
+  - **Another key for the menu**: if another mod also uses F4, open `evail-keys.ini` and change (or add)
+    the line `Menu key = F4` to another key, such as `Menu key = F3`. Then start the game again.
   - On the first start, the functions get the keys **1 to 7**, but only the ones your
     `bindings.ini` leaves free.
   - If a key is already used in your `bindings.ini`, the menu says what it does in the game and
@@ -64,7 +66,7 @@ It is not a mod menu: no spawning and no cheats, only the speedometer and the ve
 
 1. Install vodka v0.7.7 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
 2. Download the zip from this repository's [Releases](https://github.com/evaildev/vodka-evail/releases) and unzip it.
-3. Drag your own `game_scarlett_master.exe` onto `make-evail-bin.cmd`. It makes `evail.bin` next to it.
+3. Drag your own `game_scarlett_master.exe` (or the folder it is in) onto `make-evail-bin.cmd`. It makes `evail.bin` next to it.
 4. In your vodka folder, rename `vodka.exe` to `vodka.exe.original`. Then copy `vodka.exe` and `evail.bin` from the unzipped folder into it.
 5. Start vodka as usual and get in a vehicle. **F4** opens the menu (on a controller: right stick held in + d-pad down).
 
@@ -90,7 +92,7 @@ To remove it, put the original `vodka.exe` back and delete `evail.bin`. To start
 
 | Key | Controller | Does |
 |---|---|---|
-| F4 | Right stick held in + d-pad down | Open and close the menu |
+| F4 (or your `Menu key`) | Right stick held in + d-pad down | Open and close the menu |
 | Up, Down | D-pad or left stick up, down | Move |
 | Page Up, Page Down | LB, RB | Move a page |
 | Enter | A | Switch the row |

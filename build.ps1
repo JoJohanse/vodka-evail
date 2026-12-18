@@ -164,10 +164,10 @@ if ($Release) {
     $cmd = @'
 @echo off
 setlocal
-rem Makes evail.bin from YOUR OWN game file: drag game_scarlett_master.exe onto this file,
-rem or start it and paste the path. evail.bin is written next to this file.
+rem Makes evail.bin from YOUR OWN game file: drag game_scarlett_master.exe (or the folder it is in)
+rem onto this file, or start it and paste the path. evail.bin is written next to this file.
 set "GAME=%~1"
-if not defined GAME set /p "GAME=Path to your game_scarlett_master.exe: "
+if not defined GAME set /p "GAME=Path to your game_scarlett_master.exe (or its folder): "
 if not defined GAME goto nogame
 set "GAME=%GAME:"=%"
 if not exist "%GAME%" goto notfound
@@ -198,13 +198,15 @@ A speedometer for each kind of vehicle, a key panel and a small F4 menu.
 
 INSTALL
 1. Install vodka $VodkaTag (https://github.com/skuza-oss/vodka/releases) and check that the game runs.
-2. Drag your own game_scarlett_master.exe (build 1.0.2.1) onto make-evail-bin.cmd.
+2. Drag your own game_scarlett_master.exe (build 1.0.2.1), or the folder it is in, onto make-evail-bin.cmd.
    It writes evail.bin next to it. evail.bin is made from your own game file: don't share it.
 3. In your vodka folder (where its vodka.exe is), rename vodka.exe to vodka.exe.original.
 4. Copy vodka.exe and evail.bin from this folder into your vodka folder.
 5. Start vodka as usual and get in a vehicle: the speedometer shows. F4 opens its menu
    (on a controller: hold the right stick in and press d-pad down). Position and Size in the
    menu move it and make it bigger or smaller.
+   Another mod on F4 too? In evail-keys.ini (in your vodka folder after the first start),
+   change (or add) the line "Menu key = F4" to another key, such as "Menu key = F3".
 
 REMOVE
 Delete vodka.exe and evail.bin in your vodka folder, and rename vodka.exe.original back to vodka.exe.
