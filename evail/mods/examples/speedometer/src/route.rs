@@ -1,13 +1,17 @@
 //! The GPS route (2026-12-18), as the map has it: directions above the gauge (Route in HUD), and in
-//! the world (Route in world) a row of big arrows round every turn, as in the game's own races, with a
+//! the world (Route in world) a row of big arrows at the next turn, as in the game's own races, with a
 //! pin up in the air at the goal. Both are made of the game's own race chevrons, in the route's own
-//! colour on the map. They stand still; a row comes up the earlier the faster the player drives, and
-//! once up it stays until the player is past it. At a street corner the row starts at the edge of the
-//! road the player comes in on and sweeps across to the far side. A slow player who faces across the
-//! route gets a row where they meet it. Only in vehicles that use the roads, never in cutscenes.
+//! colour on the map. Which turn is the next one, the directions and the arrows have from the same
+//! place (`zrox::guide`): only where there is a way to choose, exits too, and one turn at a time. A
+//! row stands still; it comes up the earlier the faster the player drives, and stays until they are
+//! past it. At a street corner it starts at the edge of the road the player comes in on and sweeps
+//! across to the far side; at an exit it stands between the two roads. None on driveways and in the
+//! last metres, where the pin is. A slow player who faces across the route gets a row where they meet
+//! it. Only in vehicles that use the roads, never in cutscenes.
 use alloc::vec::Vec;
 
 use core::f32::consts::{FRAC_PI_2, PI};
+use zrox::guide::{Guide, Next};
 use zrox::route::{self, Corner, Route};
 use zrox::speedo::{self, Directions};
 use zrox::{Game, Script, Vec3};
@@ -29,6 +33,8 @@ const LEAD_MS: u64 = 600;
 const BEAM: f32 = 55.0;
 const PIN_FAR: f32 = 900.0;
 const PIN_NEAR: f32 = 9.0;
+/// No arrows with fewer metres left than this at the turn: the pin is there.
+const GOAL: f32 = 35.0;
 /// The player is off the route: no arrows (the game is finding a new one).
 const OFF_ROUTE: f32 = 60.0;
 /// The game takes the route away for a moment when it finds a new one: what shows stays this long.
@@ -54,18 +60,18 @@ struct Sign {
 
 /// The arrows at one turn.
 struct Row {
+    /// The turn's number ([`Next::id`]).
+    id: u32,
     corner: Corner,
-    /// Where the route is 20 m past the turn: another route through the same junction isn't this one.
-    out: Vec3,
     color: u32,
     size: f32,
     signs: Vec<Sign>,
 }
 
 impl Row {
-    fn new(corner: Corner, out: Vec3, color: u32, speed: f32) -> Row {
+    fn new(id: u32, corner: Corner, color: u32, speed: f32) -> Row {
         let signs = corner.signs.iter().map(|s| Sign { at: s.at, heading: s.heading, ground: None, marker: None }).collect();
-        Row { corner, out, color, size: SIGN * (1.0 + SIGN_FAST * (speed / 45.0).min(1.0)), signs }
+        Row { id, corner, color, size: SIGN * (1.0 + SIGN_FAST * (speed / 45.0).min(1.0)), signs }
     }
 
     /// Puts up the arrows that aren't yet, and those again whose road has another height than the
@@ -121,7 +127,8 @@ struct Pin {
 
 #[derive(Default)]
 pub struct State {
-    rows: Vec<Row>,
+    guide: Guide,
+    row: Option<Row>,
     lead: Option<Lead>,
     /// Since when the player faces another way than the route leads, and when they last did.
     lead_since: Option<u64>,
@@ -149,11 +156,11 @@ impl State {
     /// Takes everything in the world away.
     pub fn clear(&mut self, g: &Game<'_>) {
         self.lead_since = None;
-        if self.rows.is_empty() && self.pin.is_none() && self.lead.is_none() {
+        if self.row.is_none() && self.pin.is_none() && self.lead.is_none() {
             return;
         }
         let owner = self.owner(g);
-        for r in self.rows.drain(..) {
+        if let Some(r) = self.row.take() {
             remove(g, owner, r.markers());
         }
         if let Some(l) = self.lead.take() {
@@ -171,7 +178,7 @@ impl State {
         if let Some(s) = self.owner.and_then(|id| able().find(|s| s.id() == id)) {
             return Some(s);
         }
-        self.rows.clear();
+        self.row = None;
         self.lead = None;
         self.pin = None;
         let s = able().min_by_key(Script::id);
@@ -193,33 +200,28 @@ impl State {
 
     /// The game had no room for a marker.
     fn full(&mut self, now: u64) {
-        let up = self.rows.iter().flat_map(|r| &r.signs).filter(|s| s.marker.is_some()).count();
+        let up = self.row.iter().flat_map(|r| &r.signs).filter(|s| s.marker.is_some()).count();
         zrox::log!("route: the game has no room for more markers ({up} arrows up)");
         self.wait_until = now + 2000;
     }
 
-    /// The arrows at the turns ahead, and those for a player who faces across the route.
-    fn signs(&mut self, g: &Game<'_>, now: u64, r: &Route, left: f32, drive: &Drive, color: u32) {
-        let mut wanted = r.corners(left, route::reach(self.speed));
+    /// The arrows at the next turn, and those for a player who faces across the route.
+    #[allow(clippy::too_many_arguments)]
+    fn signs(&mut self, g: &Game<'_>, now: u64, r: &Route, left: f32, drive: &Drive, color: u32, next: Option<&Next>) {
         let Some(script) = self.owner(g) else { return };
-        let on = self.lead(g, now, script, r, left, drive, color, &wanted);
+        // Up when it is within reach, and then for as long as it is the next one, however slow the
+        // player gets.
+        let up = self.row.as_ref().map(|row| row.id);
+        let reach = route::reach(self.speed);
+        let wanted = next.filter(|n| !n.off_road && n.corner.left > GOAL && (up == Some(n.id) || left - n.corner.left <= reach));
+        let on = self.lead(g, now, script, r, left, drive, color, wanted.map(|n| &n.corner));
         // What the arrows in front of the player lead past isn't shown.
-        wanted.retain(|c| on.is_none_or(|on| c.left < on));
-        // Away with those behind, and those of another route. The others stay, however slow the player
-        // gets: in the turn itself the route is only what is left of it.
-        self.rows.retain(|row| {
-            let c = &row.corner;
-            let there = wanted.iter().any(|w| same(w, c)) || (r.at(c.left).distance(c.at) < 12.0 && r.at(c.left - 20.0).distance(row.out) < 12.0);
-            let keep = row.color == color && left > c.until && there && on.is_none_or(|on| c.left < on);
-            if !keep {
-                remove(g, Some(script), row.markers());
-            }
-            keep
-        });
-        for c in wanted {
-            if self.rows.iter().any(|row| row.corner.at.distance(c.at) < 12.0) {
-                continue;
-            }
+        let wanted = wanted.filter(|n| on.is_none_or(|on| n.corner.left < on));
+        if let Some(row) = self.row.take_if(|row| row.color != color || wanted.is_none_or(|n| n.id != row.id)) {
+            remove(g, Some(script), row.markers());
+        }
+        if let Some(n) = wanted.filter(|_| self.row.is_none()) {
+            let c = &n.corner;
             zrox::log!(
                 "route: arrows at {:.0}, {:.0}: {:.0} degrees, {:.0} m ahead at {:.0} km/h, {} of them",
                 c.at.x,
@@ -229,14 +231,13 @@ impl State {
                 drive.speed * 3.6,
                 c.signs.len()
             );
-            let out = r.at(c.left - 20.0);
-            self.rows.push(Row::new(c, out, color, drive.speed));
+            self.row = Some(Row::new(n.id, c.clone(), color, drive.speed));
         }
         if now < self.wait_until {
             return;
         }
-        let rows = self.rows.iter_mut().chain(self.lead.iter_mut().map(|l| &mut l.row));
-        if !rows.fold(true, |room, row| room && row.put(g, script)) {
+        let mut rows = self.row.iter_mut().chain(self.lead.iter_mut().map(|l| &mut l.row));
+        if !rows.all(|row| row.put(g, script)) {
             self.full(now);
         }
     }
@@ -244,14 +245,14 @@ impl State {
     /// The arrows for a slow player who faces across the route: where they meet it. While they are
     /// up: how many metres are left there.
     #[allow(clippy::too_many_arguments)]
-    fn lead(&mut self, g: &Game<'_>, now: u64, script: Script<'_>, r: &Route, left: f32, drive: &Drive, color: u32, wanted: &[Corner]) -> Option<f32> {
+    fn lead(&mut self, g: &Game<'_>, now: u64, script: Script<'_>, r: &Route, left: f32, drive: &Drive, color: u32, wanted: Option<&Corner>) -> Option<f32> {
         // A turn's own arrows, in front of the player, are enough.
         let seen = |c: &Corner| {
             let to = c.center() - drive.me;
             let ahead = zrox::wrap_angle(zrox::heading_of(to) - drive.facing).abs() < 0.95;
             (ahead && to.length() < 80.0) || (c.at.distance(drive.me) < 20.0 && c.degrees.abs() < 130.0)
         };
-        let slow = drive.speed < LEAD_SPEED && !wanted.iter().any(seen);
+        let slow = drive.speed < LEAD_SPEED && !wanted.is_some_and(seen);
         let found = if slow { r.lead(left, drive.me, drive.facing, &|_| None) } else { None };
         match &found {
             Some(_) => {
@@ -296,7 +297,7 @@ impl State {
         if c.signs.len() < 6 {
             return None;
         }
-        self.lead = Some(Lead { row: Row::new(c, Vec3::ZERO, color, 0.0), on });
+        self.lead = Some(Lead { row: Row::new(0, c, color, 0.0), on });
         Some(on)
     }
 
@@ -369,11 +370,6 @@ pub struct Drive {
     pub speed: f32,
 }
 
-/// The same turn, going the same way.
-fn same(a: &Corner, b: &Corner) -> bool {
-    a.at.distance(b.at) < 12.0 && (a.degrees - b.degrees).abs() < 60.0
-}
-
 /// Takes markers away, unless they went with their script.
 fn remove(g: &Game<'_>, owner: Option<Script<'_>>, markers: impl Iterator<Item = i32>) {
     if let Some(s) = owner {
@@ -405,6 +401,7 @@ pub fn step(g: &Game<'_>, s: &mut State, gauge: &mut crate::gauge::State, hud: b
     let Some((drive, found)) = found else {
         speedo::directions(None);
         s.clear(g);
+        s.guide.clear();
         if s.told.take().is_some() {
             zrox::log!("route: none");
         }
@@ -422,18 +419,19 @@ pub fn step(g: &Game<'_>, s: &mut State, gauge: &mut crate::gauge::State, hud: b
     if s.told != Some((slot, color)) {
         s.told = Some((slot, color));
         zrox::log!(
-            "route: slot {slot}, colour {color:#010X} = {rgb:06X}, {points} points, {:.0} m, player at {near:?}, {left:.0} m left, {off:.1} m off it, next turn {:?}",
-            r.length(),
-            r.next_turn(left)
+            "route: slot {slot}, colour {color:#010X} = {rgb:06X}, {points} points, {:.0} m, player at {near:?}, {left:.0} m left, {off:.1} m off it",
+            r.length()
         );
     }
-    speedo::directions(hud.then(|| Directions { color: rgb, left, turn: r.next_turn(left).map(|t| (t.degrees, left - t.left)) }));
+    let next = s.guide.next(&r, left, &|at| natives::point_on_road(g, at)).cloned();
+    let turn = next.as_ref().map(|n| n.corner.turn());
+    speedo::directions(hud.then(|| Directions { color: rgb, left, turn: turn.map(|t| (t.degrees, (left - t.left).max(0.0))) }));
 
     if !world || off > OFF_ROUTE {
         s.clear(g);
         return;
     }
-    s.signs(g, now, &r, left, drive, color);
+    s.signs(g, now, &r, left, drive, color, next.as_ref());
     // The player's own mark on the map may lie off the road the route ends on.
     let end = r.at(0.0);
     let goal = match g.waypoint() {

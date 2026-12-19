@@ -67,6 +67,7 @@ mod particles;
 mod prompt;
 mod registry;
 mod runtime;
+pub mod guide;
 pub mod route;
 pub mod scaleform;
 pub mod schedule;

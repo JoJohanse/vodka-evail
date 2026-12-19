@@ -212,3 +212,12 @@ pub fn remove_marker(g: &Game<'_>, marker: i32) {
     a.i32(marker);
     let _ = call(g, 0xAD5D_E3C4_D6CD_6A2C, &a); // _REMOVE_MARKER
 }
+
+/// Whether the place is on a road, as the game's traffic knows them (IS_POINT_ON_ROAD, with no
+/// vehicle, as the game's own scripts pass it). `None` when this build has no such command.
+pub fn point_on_road(g: &Game<'_>, at: Vec3) -> Option<bool> {
+    let mut a = Args::new();
+    a.vec3(at).handle(ScriptHandle::NONE);
+    // SAFETY: the arguments the NativeDB lists for it.
+    Some(unsafe { g.call_by_hash(0x03AC_94F6_EDA4_0B54, &a, 1) }?.bool())
+}

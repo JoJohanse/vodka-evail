@@ -8,11 +8,11 @@ use alloc::vec::Vec;
 use zrox_rt::math::{heading_of, look_direction, wrap_angle, Rotation, Vec3};
 
 /// How far ahead a turn is looked for, metres.
-const TURN_AHEAD: f32 = 1500.0;
+pub(crate) const TURN_AHEAD: f32 = 1500.0;
 /// Between the places looked at for a turn.
 const STEP: f32 = 5.0;
 /// The line's direction before and after a place is taken over this length.
-const CHORD: f32 = 15.0;
+pub(crate) const CHORD: f32 = 15.0;
 /// The least change of direction that counts as a turn, degrees, over the whole bend.
 const TURN_LEAST: f32 = 40.0;
 /// How much the direction must change at one place for it to be looked at as a turn at all (a wide
@@ -102,10 +102,23 @@ pub struct Corner {
     /// How far the road's edges are from the route's line, where the game told them: the road the
     /// player comes in on, the crossing road's far edge and its near one.
     pub road: Option<[f32; 3]>,
-    bend: Bend,
+    pub(crate) bend: Bend,
 }
 
 impl Corner {
+    /// It as a turn the directions show.
+    pub fn turn(&self) -> Turn {
+        self.bend.turn()
+    }
+
+    /// Counted from the goal of a route that is this much longer from there on.
+    pub(crate) fn shift(&mut self, by: f32) {
+        let b = &mut self.bend;
+        for l in [&mut self.left, &mut self.until, &mut b.start, &mut b.end, &mut b.counted, &mut b.middle] {
+            *l += by;
+        }
+    }
+
     /// The middle of the arrows.
     pub fn center(&self) -> Vec3 {
         self.signs.iter().fold(Vec3::ZERO, |sum, s| sum + s.at) * (1.0 / self.signs.len().max(1) as f32)
@@ -114,17 +127,29 @@ impl Corner {
 
 /// A bend that is a turn.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Bend {
-    start: f32,
-    end: f32,
+pub(crate) struct Bend {
+    pub(crate) start: f32,
+    pub(crate) end: f32,
     /// Degrees in all, left positive.
-    total: f32,
+    pub(crate) total: f32,
     /// Where the game counts to, and where it turns the most.
-    counted: f32,
-    middle: f32,
+    pub(crate) counted: f32,
+    pub(crate) middle: f32,
 }
 
-fn flat(v: Vec3) -> Vec3 {
+impl Bend {
+    fn turn(&self) -> Turn {
+        let degrees = match self.total.abs() {
+            s if s < 65.0 => 45,
+            s if s < 115.0 => 90,
+            s if s < 150.0 => 135,
+            _ => 180,
+        };
+        Turn { degrees: if self.total < 0.0 { -degrees } else { degrees }, left: self.counted }
+    }
+}
+
+pub(crate) fn flat(v: Vec3) -> Vec3 {
     let long = Vec3::new(v.x, v.y, 0.0).length().max(1e-6);
     Vec3::new(v.x / long, v.y / long, 0.0)
 }
@@ -190,7 +215,7 @@ impl Route {
     }
 
     /// From the place `from` to the place `to` (both metres left), if they are apart on the map.
-    fn way(&self, from: f32, to: f32) -> Option<Vec3> {
+    pub(crate) fn way(&self, from: f32, to: f32) -> Option<Vec3> {
         let d = self.at(to) - self.at(from);
         (d.x * d.x + d.y * d.y > 1.0).then_some(d)
     }
@@ -205,7 +230,7 @@ impl Route {
 
     /// How much the route turns in all from the place `from` to the place `to`, degrees (left
     /// positive).
-    fn turned(&self, from: f32, to: f32) -> f32 {
+    pub(crate) fn turned(&self, from: f32, to: f32) -> f32 {
         const FINE: f32 = 2.5;
         let mut last: Option<f32> = None;
         let mut sum = 0.0;
@@ -245,7 +270,7 @@ impl Route {
     }
 
     /// The first bend after the place `from` that is a turn, within `ahead` metres.
-    fn next_bend(&self, from: f32, ahead: f32) -> Option<Bend> {
+    pub(crate) fn next_bend(&self, from: f32, ahead: f32) -> Option<Bend> {
         // Looked at on a grid counted from the goal, so the turn stands still as the player nears.
         let first = (from / STEP) as i32;
         let last = ((from - ahead).max(STEP) / STEP) as i32;
@@ -280,14 +305,8 @@ impl Route {
 
     /// The first turn after the place `from`, within [`TURN_AHEAD`].
     pub fn next_turn(&self, from: f32) -> Option<Turn> {
-        let b = self.next_bend(from, TURN_AHEAD)?;
-        let degrees = match b.total.abs() {
-            s if s < 65.0 => 45,
-            s if s < 115.0 => 90,
-            s if s < 150.0 => 135,
-            _ => 180,
-        };
-        Some(Turn { degrees: if b.total < 0.0 { -degrees } else { degrees }, left: b.counted.min(from) })
+        let t = self.next_bend(from, TURN_AHEAD)?.turn();
+        Some(Turn { left: t.left.min(from), ..t })
     }
 
     /// The corners that get their arrows with the player at `from`: the next one within `ahead`
@@ -315,7 +334,7 @@ impl Route {
         self.corner(&c.bend, on_road).unwrap_or_else(|| c.clone())
     }
 
-    fn corner(&self, b: &Bend, on_road: OnRoad<'_>) -> Option<Corner> {
+    pub(crate) fn corner(&self, b: &Bend, on_road: OnRoad<'_>) -> Option<Corner> {
         let (signs, road) = match self.street_corner(b, on_road) {
             Some(found) => found,
             None => (self.round(b)?, None),
@@ -323,7 +342,7 @@ impl Route {
         if signs.len() < 3 {
             return None;
         }
-        Some(Corner { left: b.middle, at: self.at(b.middle), until: b.middle - 14.0, degrees: b.total, signs, road, bend: *b })
+        Some(Corner { left: b.middle, at: self.at(b.middle), until: (b.middle - 14.0).min(b.end + CHORD), degrees: b.total, signs, road, bend: *b })
     }
 
     /// The way into a bend, before it begins.

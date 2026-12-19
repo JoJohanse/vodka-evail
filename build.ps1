@@ -12,8 +12,8 @@ Builds vodka with Evail's DriveHUD from source, and makes evail.bin from your ow
 Results: out\vodka.exe and out\evail.bin.
 
 With -Release it makes the ready-made download instead, and needs no game file:
-out\evail-drivehud-<Version>-vodka-<tag>.zip with vodka.exe, evail-pack.exe and
-make-evail-bin.cmd, but no evail.bin (each player makes their own from their own game file).
+out\evail-drivehud-<Version>-vodka-<tag>.zip with install.cmd, uninstall.cmd, vodka.exe and evail-pack.exe,
+but no evail.bin (install.cmd makes it from each player's own game file).
 Run it from a folder outside your user folder (such as C:\vodka-evail): the programs name the
 folder they were built in, and the download is refused if that is your user folder.
 
@@ -36,13 +36,13 @@ The DriveHUD version written into the download's name and text.
 .\build.ps1 -Game "D:\GTA VI\game_scarlett_master.exe"
 
 .EXAMPLE
-.\build.ps1 -Release -Version v1.3.0
+.\build.ps1 -Release -Version v1.3.1
 #>
 param(
     [string]$Game,
-    [string]$VodkaTag = 'v0.7.7',
+    [string]$VodkaTag = 'v0.8.1',
     [switch]$Release,
-    [string]$Version = 'v1.3.0'
+    [string]$Version = 'v1.3.1'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -162,69 +162,56 @@ if ($Release) {
     $dir = Join-Path $out $name
     if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
     New-Item -ItemType Directory $dir | Out-Null
-    Copy-Item (Join-Path $out 'vodka.exe') $dir
-    Copy-Item $pack $dir
+    # install.cmd and uninstall.cmd on top, what they use in files\.
+    $files = Join-Path $dir 'files'
+    New-Item -ItemType Directory $files | Out-Null
+    Copy-Item (Join-Path $out 'vodka.exe') $files
+    Copy-Item $pack $files
     Copy-Item (Join-Path $here 'LICENSE') (Join-Path $dir 'LICENSE.txt')
-    $cmd = @'
-@echo off
-setlocal
-rem Makes evail.bin from YOUR OWN game file: drag game_scarlett_master.exe (or the folder it is in)
-rem onto this file, or start it and paste the path. evail.bin is written next to this file.
-set "GAME=%~1"
-if not defined GAME set /p "GAME=Path to your game_scarlett_master.exe (or its folder): "
-if not defined GAME goto nogame
-set "GAME=%GAME:"=%"
-if not exist "%GAME%" goto notfound
-"%~dp0evail-pack.exe" "%GAME%" "%~dp0evail.bin"
-if errorlevel 1 goto failed
-echo.
-echo Done: evail.bin is next to this file. Copy it and vodka.exe into your vodka folder (see INSTALL.txt).
-pause
-exit /b 0
-:nogame
-echo No game file given.
-pause
-exit /b 1
-:notfound
-echo Not found: "%GAME%"
-pause
-exit /b 1
-:failed
-echo.
-echo Failed: see the message above.
-pause
-exit /b 1
-'@
-    [IO.File]::WriteAllText((Join-Path $dir 'make-evail-bin.cmd'), ($cmd.Replace("`r`n", "`n").Replace("`n", "`r`n")))
+    $inst = Join-Path $here 'install'
+    foreach ($f in @(('install.cmd', $dir), ('uninstall.cmd', $dir), ('make-evail-bin.cmd', $files), ('setup.ps1', $files))) {
+        $t = [IO.File]::ReadAllText((Join-Path $inst $f[0])).Replace("`r`n", "`n").Replace("`n", "`r`n").Replace('@VODKA@', $VodkaTag.TrimStart('v'))
+        # ASCII: Windows' own PowerShell reads a file without a byte order mark in the PC's code page.
+        if ($t -match '[^\x00-\x7F]') { throw "$($f[0]) has characters outside ASCII" }
+        [IO.File]::WriteAllText((Join-Path $f[1] $f[0]), $t)
+    }
     $txt = @"
 Evail's DriveHUD $Version for vodka $VodkaTag (formerly Evail Speedometer)
-A speedometer in four styles, your GPS route, a key panel and a small F4 menu.
+A speedometer in four styles, your GPS route, a key panel and a small settings menu (F3).
 
 INSTALL
 1. Install vodka $VodkaTag (https://github.com/skuza-oss/vodka/releases) and check that the game runs.
-2. Drag your own game_scarlett_master.exe (build 1.0.2.1), or the folder it is in, onto make-evail-bin.cmd.
-   It writes evail.bin next to it. evail.bin is made from your own game file: don't share it.
-3. In your vodka folder (where its vodka.exe is), rename vodka.exe to vodka.exe.original.
-4. Copy vodka.exe and evail.bin from this folder into your vodka folder.
-5. Start vodka as usual and get in a vehicle: the speedometer shows. F4 opens its menu
-   (on a controller: hold the right stick in and press d-pad down). Style, Position and Size
+2. Unzip this download to a folder, and double-click install.cmd.
+   It finds your vodka folder and your own game_scarlett_master.exe (build 1.0.2.1), or asks for them.
+   It makes evail.bin from your game file, keeps vodka's own vodka.exe as vodka.exe.original,
+   and puts DriveHUD in place.
+3. Start vodka as usual and get in a vehicle: the speedometer shows. F3 opens its menu
+   (on a controller: hold the right stick in FIRST, then press d-pad down). Style, Position and Size
    in the menu change how it looks, move it and make it bigger or smaller.
-   Another mod on F4 too? In evail-keys.ini (in your vodka folder after the first start),
-   change (or add) the line "Menu key = F4" to another key, such as "Menu key = F3".
+   Another key for the menu: go to its Menu key row, press Enter and then the key you want.
+   Updating from v1.3.0? Your menu key stays as it was (F4), until you change it there.
 
 REMOVE
-Delete vodka.exe and evail.bin in your vodka folder, and rename vodka.exe.original back to vodka.exe.
+Double-click uninstall.cmd: it puts vodka's own vodka.exe back and deletes evail.bin.
 To start once without DriveHUD, set LARP_EVAIL=0.
 
+BY HAND
+1. Drag your own game_scarlett_master.exe, or its folder, onto files\make-evail-bin.cmd: it writes files\evail.bin.
+2. In your vodka folder (where its vodka.exe is), rename vodka.exe to vodka.exe.original.
+3. Copy files\vodka.exe and files\evail.bin into your vodka folder.
+
 ABOUT THESE FILES
-vodka.exe       vodka $VodkaTag built from source with the patch in the repository below.
-evail-pack.exe  makes evail.bin: it reads your game file on your PC. No game files are in this download.
-SHA256SUMS.txt  checksums of the files.
+install.cmd, uninstall.cmd  start files\setup.ps1, plain text you can read. It needs no administrator
+                            rights and changes only your vodka folder.
+files\vodka.exe             vodka $VodkaTag built from source with the patch in the repository below.
+files\evail-pack.exe        makes evail.bin: it reads your game file on your PC. No game files are in this download.
+evail.bin holds a few bytes of your own game file: don't share it.
+SHA256SUMS.txt              checksums of the files.
 Source, build script and licence (GPL-3.0-or-later): https://github.com/evaildev/vodka-evail
 Not affiliated with Rockstar Games or Take-Two Interactive.
 "@
     [IO.File]::WriteAllText((Join-Path $dir 'INSTALL.txt'), ($txt.Replace("`r`n", "`n").Replace("`n", "`r`n")))
-    $sums = Get-ChildItem $dir -File | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-Sha256 $_.FullName), $_.Name }
+    $sums = Get-ChildItem $dir -File -Recurse | Sort-Object FullName | ForEach-Object { '{0}  {1}' -f (Get-Sha256 $_.FullName), $_.FullName.Substring($dir.Length + 1) }
     [IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS.txt'), (($sums -join "`r`n") + "`r`n"))
     $zip = "$dir.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
@@ -240,4 +227,4 @@ Run 'evail-pack' { & $pack $Game (Join-Path $out 'evail.bin') }
 
 Step 'Done'
 "out\vodka.exe and out\evail.bin are ready. Copy both into the folder of your vodka $VodkaTag install,"
-"next to its vodka.exe (keep a copy of the original vodka.exe). Then start vodka as usual: the speedometer shows in a vehicle, and F4 (or right stick in + d-pad down) opens its menu."
+"next to its vodka.exe (keep a copy of the original vodka.exe). Then start vodka as usual: the speedometer shows in a vehicle, and F3 (or right stick held in, then d-pad down) opens its menu."

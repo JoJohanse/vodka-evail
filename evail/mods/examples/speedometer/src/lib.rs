@@ -4,9 +4,9 @@
 //! functions in the game; the host (vodka with the Evail patch) draws the gauge, the panel and the
 //! menu, in the gauge's look (`zrox::speedo::menu_look`).
 //!
-//! **F4** (on a pad: the right stick held in, then d-pad down) opens the menu: the speedometer and
-//! the key panel on or off, km/h or mph, where it sits and how big it is, and a row for each
-//! vehicle function. Tab on a function's row gives it a key (the host keeps the keys in
+//! **F3** (on a pad: the right stick held in, then d-pad down) opens the menu: the speedometer and
+//! the key panel on or off, km/h or mph, where it sits and how big it is, the menu's own key, and a
+//! row for each vehicle function. Tab on a function's row gives it a key (the host keeps the keys in
 //! `evail-keys.ini`); on the first start the functions get 1 to 7 where the game leaves them free.
 
 #![no_std]
@@ -73,7 +73,7 @@ const ROW_FIRST_PERSON: usize = 6;
 const ROW_ROUTE_HUD: usize = 7;
 const ROW_ROUTE_ROAD: usize = 8;
 const ROW_CLEAN: usize = 9;
-const FIRST_FUNCTION: usize = 10;
+const FIRST_FUNCTION: usize = 11;
 
 /// The vehicle functions, in row order: the row's label (the host's key panel finds a function's
 /// key by it), what it does, and its bit in `functions.rs`.
@@ -91,6 +91,7 @@ zrox::register!(register);
 
 fn register(m: &mut Mod) {
     zrox::speedo::menu_look(1);
+    // The host sends this key for whichever one the player has picked.
     m.menu(Key::F4, SpeedoMenu);
     m.on_unload(|_| {
         zrox::speedo::show(None);
@@ -185,9 +186,12 @@ fn rows() -> Vec<Row> {
         Row::toggle("Route in HUD", ROUTE_HUD.load(Relaxed))
             .description("The next turn and the distance left above the speedometer, in the route's colour on the map."),
         Row::toggle("Route in world", ROUTE_ROAD.load(Relaxed))
-            .description("Big arrows round every turn and a pin at the goal, in the route's colour on the map. They come up earlier the faster you drive."),
+            .description("Big arrows at the next turn or exit and a pin at the goal, in the route's colour on the map. They come up earlier the faster you drive."),
         Row::toggle("Clean screen", CLEAN.load(Relaxed))
             .description("Hides everything this mod shows, for pictures and videos. Press it again to bring it back. Tab: give it a key."),
+        // The host asks for the key and keeps it (it knows the row by its label).
+        Row::action("Menu key")
+            .description("The key that opens this menu. Enter, then the new key."),
     ];
     for (label, what, _) in FUNCTIONS {
         rows.push(Row::action(label).description(alloc::format!("{what} Tab: change its key.")));
