@@ -120,7 +120,11 @@ impl State {
         if matches!(self.kind, Some(Kind::Boat | Kind::JetSki | Kind::Helicopter | Kind::Plane)) {
             return None;
         }
-        Some(crate::route::Drive { me: v.position().ok()?, facing: v.heading().ok()?, speed: v.velocity().ok()?.length() })
+        let me = v.position().ok()?;
+        // The camera that follows the player, unless it is somewhere else for a moment.
+        let camera = g.gameplay_camera().position;
+        let eye = if camera.is_finite() && camera.distance(me) < 30.0 { camera } else { me };
+        Some(crate::route::Drive { me, facing: v.heading().ok()?, speed: v.velocity().ok()?.length(), eye })
     }
 }
 

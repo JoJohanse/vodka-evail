@@ -43,7 +43,8 @@ const HOME_MOVES_LOGGED: u32 = 5;
 /// the speedometer and the key panel's lit icons. Engine calls already ran on whichever worker had
 /// become home (the game runs its own scripts on any worker too), one thread at a time (`BUSY`);
 /// every repeating task counts time, not calls.
-pub const HOME_STALE_MS: u64 = 60;
+/// 2026-12-19: 25 ms, so nearly every call counts: at 60 the speedometer got 10 to 15 readings a second.
+pub const HOME_STALE_MS: u64 = 25;
 /// How many distinct foreign thread ids get a log line.
 const FOREIGN_THREADS_LOGGED: usize = 8;
 

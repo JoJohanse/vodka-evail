@@ -7,7 +7,8 @@
 //! past it. At a street corner it starts at the edge of the road the player comes in on and sweeps
 //! across to the far side; at an exit it stands between the two roads. None on driveways and in the
 //! last metres, where the pin is. A slow player who faces across the route gets a row where they meet
-//! it. Only in vehicles that use the roads, never in cutscenes.
+//! it. An arrow shows only from its front: from behind it would point the wrong way, and one right
+//! beside the player would cover the screen. Only in vehicles that use the roads, never in cutscenes.
 use alloc::vec::Vec;
 
 use core::f32::consts::{FRAC_PI_2, PI};
@@ -56,6 +57,14 @@ struct Sign {
     /// The road's height there, once its collision was loaded.
     ground: Option<f32>,
     marker: Option<i32>,
+    /// Whether the player is to see it from where they are.
+    seen: bool,
+}
+
+impl Sign {
+    fn place(&self) -> route::Sign {
+        route::Sign { at: self.at, heading: self.heading }
+    }
 }
 
 /// The arrows at one turn.
@@ -69,9 +78,24 @@ struct Row {
 }
 
 impl Row {
-    fn new(id: u32, corner: Corner, color: u32, speed: f32) -> Row {
-        let signs = corner.signs.iter().map(|s| Sign { at: s.at, heading: s.heading, ground: None, marker: None }).collect();
-        Row { id, corner, color, size: SIGN * (1.0 + SIGN_FAST * (speed / 45.0).min(1.0)), signs }
+    /// `from`: where on the way to the turn the arrows are to stand apart for the player.
+    fn new(id: u32, corner: Corner, color: u32, speed: f32, from: Vec3) -> Row {
+        let size = SIGN * (1.0 + SIGN_FAST * (speed / 45.0).min(1.0));
+        let signs = route::spread(&corner.signs, from, size);
+        let signs = signs.iter().map(|s| Sign { at: s.at, heading: s.heading, ground: None, marker: None, seen: false }).collect();
+        Row { id, corner, color, size, signs }
+    }
+
+    /// Takes the arrows away that a player with their eyes at `eye` would see from behind or right
+    /// beside them; they come back when that has changed.
+    fn look(&mut self, g: &Game<'_>, script: Script<'_>, eye: Vec3) {
+        for s in &mut self.signs {
+            s.seen = s.place().seen(eye, s.seen);
+            if !s.seen && s.marker.is_some() {
+                remove(g, Some(script), s.marker.take().into_iter());
+                s.ground = None;
+            }
+        }
     }
 
     /// Puts up the arrows that aren't yet, and those again whose road has another height than the
@@ -79,7 +103,7 @@ impl Row {
     fn put(&mut self, g: &Game<'_>, script: Script<'_>) -> bool {
         // The tip is up in the model: turned a quarter it points right, or left.
         let quarter = if self.corner.degrees < 0.0 { FRAC_PI_2 } else { -FRAC_PI_2 };
-        for s in &mut self.signs {
+        for s in self.signs.iter_mut().filter(|s| s.seen) {
             if s.ground.is_some() {
                 continue;
             }
@@ -222,6 +246,7 @@ impl State {
         }
         if let Some(n) = wanted.filter(|_| self.row.is_none()) {
             let c = &n.corner;
+            let row = Row::new(n.id, c.clone(), color, drive.speed, r.at(c.left + route::SIGN_EYE));
             zrox::log!(
                 "route: arrows at {:.0}, {:.0}: {:.0} degrees, {:.0} m ahead at {:.0} km/h, {} of them",
                 c.at.x,
@@ -229,9 +254,18 @@ impl State {
                 c.degrees,
                 left - c.left,
                 drive.speed * 3.6,
-                c.signs.len()
+                row.signs.len()
             );
-            self.row = Some(Row::new(n.id, c.clone(), color, drive.speed));
+            // The route's own points there, so a turn that is told wrong can be looked into from the log.
+            let mut line = alloc::string::String::new();
+            for p in r.points(c.left + 90.0, c.left - 90.0).take(40) {
+                line += &alloc::format!(" {:.0},{:.0}", p.x, p.y);
+            }
+            zrox::log!("route: its points there:{line}");
+            self.row = Some(row);
+        }
+        for row in self.row.iter_mut().chain(self.lead.iter_mut().map(|l| &mut l.row)) {
+            row.look(g, script, drive.eye);
         }
         if now < self.wait_until {
             return;
@@ -250,7 +284,8 @@ impl State {
         let seen = |c: &Corner| {
             let to = c.center() - drive.me;
             let ahead = zrox::wrap_angle(zrox::heading_of(to) - drive.facing).abs() < 0.95;
-            (ahead && to.length() < 80.0) || (c.at.distance(drive.me) < 20.0 && c.degrees.abs() < 130.0)
+            let front = c.signs.iter().filter(|s| s.seen(drive.eye, true)).count() >= 3;
+            (ahead && front && to.length() < 80.0) || (c.at.distance(drive.me) < 20.0 && c.degrees.abs() < 130.0)
         };
         let slow = drive.speed < LEAD_SPEED && !wanted.is_some_and(seen);
         let found = if slow { r.lead(left, drive.me, drive.facing, &|_| None) } else { None };
@@ -297,7 +332,7 @@ impl State {
         if c.signs.len() < 6 {
             return None;
         }
-        self.lead = Some(Lead { row: Row::new(0, c, color, 0.0), on });
+        self.lead = Some(Lead { row: Row::new(0, c, color, 0.0, drive.me), on });
         Some(on)
     }
 
@@ -368,6 +403,8 @@ pub struct Drive {
     /// Its heading, radians, and speed, m/s.
     pub facing: f32,
     pub speed: f32,
+    /// Where the player looks from.
+    pub eye: Vec3,
 }
 
 /// Takes markers away, unless they went with their script.
@@ -423,7 +460,21 @@ pub fn step(g: &Game<'_>, s: &mut State, gauge: &mut crate::gauge::State, hud: b
             r.length()
         );
     }
-    let next = s.guide.next(&r, left, &|at| natives::point_on_road(g, at)).cloned();
+    let next = s.guide.next_with(&r, left, &|at| natives::point_on_road(g, at), &|at| natives::road_way(g, at)).cloned();
+    for b in s.guide.news() {
+        zrox::log!(
+            "route: a road beside it at {:.0}, {:.0} ({}): {}; traffic on its own {:?}, on that {:?}, {:.0} to {:.0} m off, gone at {}",
+            b.at.x,
+            b.at.y,
+            if b.side > 0.0 { "left" } else { "right" },
+            if b.half { "the other half of the same road" } else { "an exit" },
+            b.own,
+            b.other,
+            b.away[0],
+            b.away[1],
+            b.gone
+        );
+    }
     let turn = next.as_ref().map(|n| n.corner.turn());
     speedo::directions(hud.then(|| Directions { color: rgb, left, turn: turn.map(|t| (t.degrees, (left - t.left).max(0.0))) }));
 

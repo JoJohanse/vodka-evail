@@ -10,7 +10,7 @@ use zrox_rt::math::{heading_of, look_direction, wrap_angle, Rotation, Vec3};
 /// How far ahead a turn is looked for, metres.
 pub(crate) const TURN_AHEAD: f32 = 1500.0;
 /// Between the places looked at for a turn.
-const STEP: f32 = 5.0;
+pub(crate) const STEP: f32 = 5.0;
 /// The line's direction before and after a place is taken over this length.
 pub(crate) const CHORD: f32 = 15.0;
 /// The least change of direction that counts as a turn, degrees, over the whole bend.
@@ -18,12 +18,36 @@ const TURN_LEAST: f32 = 40.0;
 /// How much the direction must change at one place for it to be looked at as a turn at all (a wide
 /// bend, as on a motorway, never does).
 const BEND_SEEN: f32 = 25.0;
+/// The player is through a sharp turn this far past its middle.
+const PAST: f32 = 8.0;
 /// The points before a corner belong to it when they are this near, metres.
 const CORNER: f32 = 25.0;
+/// A turn of more degrees than this goes back: which way round is told by the side the way back is on,
+/// at least so many metres off; where it is on the same line, to the left, as one drives on the right.
+pub(crate) const BACK: f32 = 150.0;
+const BACK_ASIDE: f32 = 1.5;
+/// So many places on from where the route leans it may go back.
+const BACK_SOON: i32 = 4;
+/// Looked at this far from it each way.
+const BACK_FAR: [f32; 3] = [20.0, 30.0, 40.0];
+/// How wide a turn back is drawn at least and at most, and how long the ways to it and from it are.
+const BACK_WIDE: (f32, f32) = (9.0, 16.0);
+const BACK_LONG: f32 = 60.0;
 /// Two corners this near each other are one move: both get their arrows at once.
 const CLOSE: f32 = 45.0;
 /// As long as the direction changes by this much the bend goes on.
 const BEND_LEAST: f32 = 15.0;
+/// Two corners right after each other, to one side and to the other, add up to nothing: each is one of
+/// its own where it turns at least this many degrees up to where the road turns the other way, which is
+/// where it does so by this many within [`STEP`] metres.
+const TURN_ALONE: f32 = 60.0;
+const OTHER_WAY: f32 = 12.0;
+/// A corner to the other side turns this many degrees there. Within so many metres it leaves a bend only
+/// the room up to it ([`Bend::room`]), and that is never taken for less than so many.
+const OTHER_TURN: f32 = 35.0;
+const ROOM: (f32, f32) = (4.0, 28.0);
+/// Nothing turns the other way near a bend.
+pub(crate) const OPEN: (f32, f32) = (f32::INFINITY, f32::INFINITY);
 /// How many arrows stand round a corner, and how far apart: at least, and at most in a long bend.
 const SIGNS: usize = 9;
 const SIGN_STEP: f32 = 2.8;
@@ -46,6 +70,19 @@ const EDGE_IN: f32 = 6.0;
 const EDGE_FAR: f32 = 6.5;
 const EDGE_LEAST: f32 = 3.5;
 const EDGE_MOST: f32 = 12.0;
+/// Two arrows look like one heap to the player unless they stand this far apart to the side (against
+/// how tall they are: how broad and how thick they look, and a little air), or the farther one is
+/// this many times as far off. Looked at from the route, this far before the turn.
+const SIGN_WIDE: f32 = 0.55;
+const SIGN_THICK: f32 = 0.2;
+const SIGN_DEEPER: f32 = 1.3;
+pub const SIGN_EYE: f32 = 35.0;
+/// An arrow shows only to a player it points the right way for: never from behind, where it points the
+/// other way, nor from its edge (the cosine off its front), and none this near to their eyes, metres.
+/// One that is hidden has to be seen this much better to come back, so nothing blinks.
+const SEEN_FRONT: f32 = 0.2;
+const SEEN_NEAR: f32 = 8.0;
+const SEEN_AGAIN: (f32, f32) = (0.15, 3.0);
 /// A corner is a street corner when the route passes this near to where its two straight ways meet.
 const CORNER_TIGHT: f32 = 9.0;
 /// A player who faces this much another way than the route leads, and across it (at least this
@@ -84,6 +121,54 @@ pub struct Sign {
     /// Which way it faces away from the player, radians (the game's heading): seen along it the
     /// arrow points right (the corner's `degrees` below 0) or left.
     pub heading: f32,
+}
+
+impl Sign {
+    /// Whether a player whose eyes are at `eye` is to see it; `now`: whether it shows already.
+    pub fn seen(&self, eye: Vec3, now: bool) -> bool {
+        let to = Vec3::new(self.at.x - eye.x, self.at.y - eye.y, 0.0);
+        let away = to.length().max(0.1);
+        let face = look_direction(Rotation { pitch: 0.0, roll: 0.0, yaw: self.heading });
+        let front = (to.x * face.x + to.y * face.y) / away;
+        let (more, farther) = if now { (0.0, 0.0) } else { SEEN_AGAIN };
+        front > SEEN_FRONT + more && away > SEEN_NEAR + farther
+    }
+}
+
+/// The arrows of a row, `size` metres tall, that stand apart for a player at `eye`: along the same
+/// line, the first one first, none hidden behind the one before it.
+pub fn spread(signs: &[Sign], eye: Vec3, size: f32) -> Vec<Sign> {
+    /// Between two arrows the row is looked at in so many places.
+    const FINE: usize = 4;
+    // Which way it is, how far off, and how broad it looks, radians.
+    let looks = |s: &Sign| {
+        let to = Vec3::new(s.at.x - eye.x, s.at.y - eye.y, 0.0);
+        let away = to.length().max(1.0);
+        let face = look_direction(Rotation { pitch: 0.0, roll: 0.0, yaw: s.heading });
+        let (front, edge) = ((to.x * face.x + to.y * face.y) / away, (to.x * face.y - to.y * face.x) / away);
+        (heading_of(to), away, (SIGN_WIDE * front.abs() + SIGN_THICK * edge.abs()) * size / away)
+    };
+    let mut kept: Vec<Sign> = Vec::new();
+    for i in 0..signs.len() * FINE {
+        let (a, part) = (signs[i / FINE], (i % FINE) as f32 / FINE as f32);
+        let b = match signs.get(i / FINE + 1) {
+            Some(b) => *b,
+            None if part > 0.0 => break,
+            None => a,
+        };
+        let s = Sign { at: a.at + (b.at - a.at) * part, heading: wrap_angle(a.heading + wrap_angle(b.heading - a.heading) * part) };
+        if let Some(last) = kept.last() {
+            let (l, m) = (looks(last), looks(&s));
+            let apart = wrap_angle(m.0 - l.0).abs() >= (l.2 + m.2) / 2.0;
+            let deeper = m.1 >= l.1 * SIGN_DEEPER || l.1 >= m.1 * SIGN_DEEPER;
+            // Never nearer each other than they were, so there are not more of them than before.
+            if last.at.distance(s.at) < a.at.distance(b.at).max(SIGN_STEP) - 0.1 || !(apart || deeper) {
+                continue;
+            }
+        }
+        kept.push(s);
+    }
+    kept
 }
 
 /// The big arrows that stand at a corner, as in the game's own races: a row that follows the turn
@@ -135,6 +220,8 @@ pub(crate) struct Bend {
     /// Where the game counts to, and where it turns the most.
     pub(crate) counted: f32,
     pub(crate) middle: f32,
+    /// How far from its middle the road begins to turn the other way, before it and after it, metres.
+    pub(crate) room: (f32, f32),
 }
 
 impl Bend {
@@ -168,6 +255,12 @@ impl Route {
         (left[0] > 1.0).then_some(Route { points, left })
     }
 
+    /// Its points between the places `from` and `to` (metres left), as the game gave them (for the log).
+    pub fn points(&self, from: f32, to: f32) -> impl Iterator<Item = Vec3> + '_ {
+        self.points.iter().zip(&self.left).filter(move |(_, l)| (to..=from).contains(*l)).map(|(p, _)| *p)
+    }
+
+    /// How long it is, metres.
     pub fn length(&self) -> f32 {
         self.left[0]
     }
@@ -221,7 +314,7 @@ impl Route {
     }
 
     /// How much the route turns at `left`, degrees (left positive), over `reach` metres each way.
-    fn bend(&self, left: f32, reach: f32) -> f32 {
+    pub(crate) fn bend(&self, left: f32, reach: f32) -> f32 {
         match (self.way(left + reach, left), self.way(left, left - reach)) {
             (Some(a), Some(b)) => wrap_angle(heading_of(b) - heading_of(a)).to_degrees(),
             _ => 0.0,
@@ -260,13 +353,76 @@ impl Route {
             if a.x * a.x + a.y * a.y < 0.01 || b.x * b.x + b.y * b.y < 0.01 {
                 continue;
             }
-            let turn = wrap_angle(heading_of(b) - heading_of(a)) * if left_turn { 1.0 } else { -1.0 };
+            let turn = wrap_angle(heading_of(b) - heading_of(a));
+            // Right back it may count as either way round.
+            let turn = if turn.to_degrees().abs() > BACK { turn.abs() } else if left_turn { turn } else { -turn };
             if turn > most.0 + 0.01 {
                 let near = self.left[i - 1] - self.left[i] <= CORNER;
                 most = (turn, self.left[if near { i - 1 } else { i }], self.left[i]);
             }
         }
         (most.1, most.2)
+    }
+
+    /// The place between these two where the route turns the most, whichever way round.
+    fn goes_back(&self, start: f32, end: f32) -> f32 {
+        let mut most = (0.0, (start + end) / 2.0);
+        let mut l = start;
+        while l >= end {
+            let turn = self.bend(l, STEP).abs();
+            if turn > most.0 {
+                most = (turn, l);
+            }
+            l -= 1.0;
+        }
+        most.1
+    }
+
+    /// How far to the left of its way there the route comes back between these places, metres, where it
+    /// goes the way `a` first.
+    fn aside(&self, start: f32, end: f32, a: Vec3) -> f32 {
+        let aside = |from: f32, to: f32, a: Vec3| {
+            let off = self.at(to) - self.at(from);
+            a.x * off.y - a.y * off.x
+        };
+        let mut side_by = aside(start, end, flat(a));
+        // Farther out from where it goes back the two ways are told apart better, as long as they still
+        // run side by side.
+        let middle = self.goes_back(start, end);
+        for far in BACK_FAR {
+            let (from, to) = (middle + far, middle - far);
+            if from > self.length() || to < 5.0 {
+                break;
+            }
+            let Some((a, b)) = self.way(from, from - 5.0).zip(self.way(to, to - 5.0)) else { break };
+            let (a, b) = (flat(a), flat(b));
+            if a.x * b.x + a.y * b.y > -0.75 {
+                break;
+            }
+            side_by = aside(from, to, a);
+        }
+        side_by
+    }
+
+    /// `total` degrees between these places, the right way round for a turn back.
+    fn way_back(&self, start: f32, end: f32, total: f32) -> f32 {
+        let start = start.min(self.length());
+        // Straight back the pieces before and after it may have been summed up either way.
+        let Some((a, b)) = self.way(start, start - 5.0).zip(self.way(end + 5.0, end)) else { return total };
+        let turn = wrap_angle(heading_of(b) - heading_of(a)).to_degrees();
+        if total.abs() <= BACK && (turn.abs() <= BACK || total.abs() > 90.0) {
+            return total;
+        }
+        let side_by = self.aside(start, end, a);
+        let side = if side_by < -BACK_ASIDE { -1.0 } else { 1.0 };
+        total.abs().max(turn.abs()).min(180.0) * side
+    }
+
+    /// From the place `from` as far as the route doesn't turn `least` degrees to the other side than `side`,
+    /// at most `by` metres: back along it, or on where `by` is negative.
+    fn own(&self, from: f32, by: f32, side: f32, least: f32) -> f32 {
+        let on = |k: i32| from + k as f32 * by.signum();
+        (1..=by.abs() as i32).map(on).take_while(|&l| self.bend(l, STEP) * side.signum() > -least).last().unwrap_or(from)
     }
 
     /// The first bend after the place `from` that is a turn, within `ahead` metres.
@@ -277,10 +433,17 @@ impl Route {
         let bend = |i: i32| self.bend(i as f32 * STEP, CHORD);
         let mut i = first;
         while i >= last {
-            let here = bend(i);
+            let mut here = bend(i);
             if here.abs() >= BEND_SEEN {
+                // It only leans here, and right after that it goes back: that is the turn.
+                if here.abs() <= BACK {
+                    if let Some(k) = (1..=BACK_SOON).map(|d| i - d).find(|&k| k >= last && bend(k).abs() > BACK) {
+                        (i, here) = (k, bend(k));
+                    }
+                }
                 // The whole bend: as long as the road keeps turning the same way round it.
-                let same = |k: i32| bend(k) * here.signum() >= BEND_LEAST;
+                // (Right back it may count as either way round.)
+                let same = |k: i32| bend(k) * here.signum() >= BEND_LEAST || bend(k).abs() > BACK;
                 let (mut before, mut after) = (i, i);
                 while before < i + 4 && same(before + 1) {
                     before += 1;
@@ -288,15 +451,27 @@ impl Route {
                 while after > i - 10 && after > 1 && same(after - 1) {
                     after -= 1;
                 }
-                let (start, end) = (before as f32 * STEP + CHORD, after as f32 * STEP - CHORD);
-                let total = self.turned(start, end);
+                let (mut start, mut end) = (before as f32 * STEP + CHORD, after as f32 * STEP - CHORD);
+                let mut total = self.way_back(start, end, self.turned(start, end));
+                if here.abs() <= BACK && total.abs() <= BACK && (total.abs() < TURN_LEAST || total * here < 0.0) {
+                    let (s, e) = (self.own(start - CHORD, CHORD, here, OTHER_WAY), self.own(end + CHORD, -CHORD, here, OTHER_WAY));
+                    let alone = self.turned(s, e);
+                    if alone * here.signum() >= TURN_ALONE {
+                        (start, end, total) = (s, e, alone);
+                    }
+                }
                 if total.abs() < TURN_LEAST {
                     // The road only leans here: on to what comes after it.
                     i = after - 1;
                     continue;
                 }
-                let (counted, middle) = self.bend_start(start, end, here > 0.0);
-                return Some(Bend { start, end, total, counted, middle });
+                let (counted, middle) = self.bend_start(start, end, total > 0.0);
+                let free = |by: f32| {
+                    let long = (self.own(middle, by, total, OTHER_TURN) - middle).abs();
+                    if long < ROOM.1 - 0.5 { long.max(ROOM.0) } else { f32::INFINITY }
+                };
+                let room = if total.abs() > BACK { OPEN } else { (free(ROOM.1), free(-ROOM.1)) };
+                return Some(Bend { start, end, total, counted, middle, room });
             }
             i -= 1;
         }
@@ -335,19 +510,27 @@ impl Route {
     }
 
     pub(crate) fn corner(&self, b: &Bend, on_road: OnRoad<'_>) -> Option<Corner> {
-        let (signs, road) = match self.street_corner(b, on_road) {
+        let (mut signs, road) = match self.street_corner(b, on_road) {
             Some(found) => found,
             None => (self.round(b)?, None),
         };
+        // Where it turns the other way right after this none is to stand in the way there.
+        if b.room.1.is_finite() {
+            let turns = b.middle - b.room.1 - 2.0;
+            signs.retain(|s| (0..=17).map(|i| self.at(turns - i as f32 * 2.0) - s.at).all(|d| d.x * d.x + d.y * d.y > 16.0));
+        }
         if signs.len() < 3 {
             return None;
         }
-        Some(Corner { left: b.middle, at: self.at(b.middle), until: (b.middle - 14.0).min(b.end + CHORD), degrees: b.total, signs, road, bend: *b })
+        Some(Corner { left: b.middle, at: self.at(b.middle), until: (b.middle - PAST).min(b.end + CHORD), degrees: b.total, signs, road, bend: *b })
     }
 
     /// The way into a bend, before it begins.
     fn way_in(&self, b: &Bend) -> Option<Vec3> {
         let (top, start) = (self.length(), b.start.min(self.length()));
+        if b.room.0.is_finite() {
+            return self.way(b.middle + b.room.0, b.middle + b.room.0 * 0.4);
+        }
         self.way((start + 10.0).min(top), start).or_else(|| self.way(start, start - 4.0)).or_else(|| self.way(start, start - 8.0))
     }
 
@@ -356,7 +539,12 @@ impl Route {
     /// game told them (in, far, near), if it did. `None` for a bend that is no street corner.
     fn street_corner(&self, b: &Bend, on_road: OnRoad<'_>) -> Option<(Vec<Sign>, Option<[f32; 3]>)> {
         let d_in = flat(self.way_in(b)?);
-        let d_out = flat(self.way(b.end, b.end - 10.0).or_else(|| self.way(b.end + 8.0, b.end))?);
+        let d_out = if b.room.1.is_finite() {
+            self.way(b.middle - b.room.1 * 0.4, b.middle - b.room.1)
+        } else {
+            self.way(b.end, b.end - 10.0).or_else(|| self.way(b.end + 8.0, b.end))
+        };
+        let d_out = flat(d_out?);
         let into = heading_of(d_in);
         let angle = wrap_angle(heading_of(d_out) - into).to_degrees();
         if angle * b.total <= 0.0 || !(35.0..=150.0).contains(&angle.abs()) {
@@ -365,7 +553,7 @@ impl Route {
         let cross = |a: Vec3, c: Vec3| a.x * c.y - a.y * c.x;
         let turn = cross(d_in, d_out);
         // Where the two straight ways meet, and the route must pass near it.
-        let (a0, b0) = (self.at(b.start.min(self.length())), self.at(b.end));
+        let (a0, b0) = (self.at(b.start.min(b.middle + b.room.0).min(self.length())), self.at(b.end.max(b.middle - b.room.1)));
         let (s, u) = (cross(b0 - a0, d_out) / turn, cross(b0 - a0, d_in) / turn);
         if !(0.0..=60.0).contains(&s) || !(-60.0..=0.0).contains(&u) {
             return None;
@@ -440,14 +628,37 @@ impl Route {
             let done = (wrap_angle(heading_of(z.0 - a.0) - into).to_degrees().abs() / angle.abs()).clamp(0.0, 1.0);
             signs.push(Sign { at: a.0 + (z.0 - a.0) * t, heading: facing(end_off + (1.0 - done) * SIGN_TURNED) });
         }
-        for i in 0..SIGNS_ON {
+        // Not across the way the route goes on where it turns the other way right after it.
+        let on = if b.room.1.is_finite() { ((b.room.1 / SIGN_STEP) as usize).clamp(1, SIGNS_ON) } else { SIGNS_ON };
+        for i in 0..on {
             signs.push(Sign { at: t0 + d_out * (i as f32 * SIGN_STEP), heading: facing(end_off) });
         }
         Some((signs, road))
     }
 
+    /// The arrows where the route turns back at one place, often on the very line it came: round as a car
+    /// would go, from the road it comes on over to the one back.
+    fn round_back(&self, b: &Bend) -> Option<Vec<Sign>> {
+        let start = b.start.min(self.length());
+        let at = self.goes_back(start, b.end);
+        let p = self.at(at);
+        // The road's own way there, and not how the route leans at the end of it.
+        let from = (at + BACK_FAR[1]).min(self.length());
+        let d = flat(self.way(from, at + 12.0).filter(|_| from > at + 17.0).or_else(|| self.way_in(b))?);
+        let wide = self.aside(start, b.end, d).abs().clamp(BACK_WIDE.0, BACK_WIDE.1);
+        let over = Vec3::new(-d.y, d.x, 0.0) * (wide * b.total.signum());
+        let far = d * -BACK_LONG;
+        let (a, z) = (self.at((at + BACK_LONG).min(self.length())).z - p.z, self.at((at - BACK_LONG).max(0.0)).z - p.z);
+        let u = Route::new(alloc::vec![p + far + Vec3::new(0.0, 0.0, a), p, p + over, p + over + far + Vec3::new(0.0, 0.0, z)])?;
+        let turn = u.next_bend(u.length(), BACK_LONG * 2.0)?;
+        u.round(&turn)
+    }
+
     /// A bend's arrows: along the route's line, moved to the outside of the turn.
     fn round(&self, b: &Bend) -> Option<Vec<Sign>> {
+        if b.total.abs() > BACK && self.bend(self.goes_back(b.start.min(self.length()), b.end), STEP).abs() > BACK {
+            return self.round_back(b);
+        }
         let into = heading_of(self.way_in(b)?);
         // Which side the route turns to: 1 right, -1 left.
         let side = if b.total < 0.0 { 1.0 } else { -1.0 };
@@ -455,15 +666,18 @@ impl Route {
         // along it and how far the turn has got there, degrees.
         let mut line: Vec<(Vec3, f32, f32)> = Vec::new();
         let (mut got, mut last) = (0.0f32, into);
-        let mut l = b.start + 12.0;
-        while l >= b.end - 30.0 {
+        let mut l = (b.start + 12.0).min(b.middle + b.room.0);
+        let last_place = (b.end - 30.0).max(b.middle - b.room.1);
+        while l >= last_place {
             // Looked at over some metres, so a sharp corner becomes a curve.
             let Some(way) = self.way(l + 6.0, l - 6.0) else {
                 l -= 1.0;
                 continue;
             };
             let h = heading_of(way);
-            got -= wrap_angle(h - last).to_degrees() * side;
+            let by = -wrap_angle(h - last).to_degrees() * side;
+            // Straight back it may count as either way round: it is the way the whole turn goes.
+            got += if by < -BACK { by + 360.0 } else { by };
             last = h;
             let part = (got / b.total.abs()).clamp(0.0, 1.0);
             let d = flat(way);
@@ -700,6 +914,73 @@ mod tests {
         assert_eq!(r.placed(&m, &|_| Some(true)).road, None);
     }
 
+    /// How far apart two arrows look from `eye`, against how tall the farther one looks, and how many
+    /// times as far off the farther one is.
+    fn apart(eye: Vec3, a: &Sign, b: &Sign) -> (f32, f32) {
+        let (a, b) = (a.at - eye, b.at - eye);
+        let (x, y) = (a.length().min(b.length()), a.length().max(b.length()));
+        (wrap_angle(heading_of(a) - heading_of(b)).abs() * y, y / x)
+    }
+
+    #[test]
+    fn the_arrows_stand_apart_for_a_player_on_the_way_in() {
+        // As at -1328, -1839 and -1073, -2033 (2026-12-19): a wide road, where the first seven arrows
+        // stood one behind the other.
+        for (wide, side) in [(5.0, 1.0), (9.0, 1.0), (12.0, 1.0), (9.0, -1.0)] {
+            let r = line(&[(0.0, 0.0), (0.0, 200.0), (150.0 * side, 200.0)]);
+            let road = |p: Vec3| Some((p.x.abs() <= wide && p.y <= 200.0 + wide) || (p.y - 200.0).abs() <= wide);
+            let c = r.placed(&r.corners(300.0, 200.0)[0], &road);
+            let eye = r.at(c.left + SIGN_EYE);
+            let heap = c.signs.windows(2).filter(|w| apart(eye, &w[0], &w[1]).0 < 1.0).count();
+            let s = spread(&c.signs, eye, 2.5);
+            // On a wider road they stand farther to the side, and hide each other less.
+            assert!((heap >= 2 || wide > 5.0) && (5..=c.signs.len()).contains(&s.len()), "{wide} m: {heap} {} {s:?}", c.signs.len());
+            assert_eq!(s[0], c.signs[0], "it still starts at the road's edge");
+            assert!(s.last().unwrap().at.distance(c.signs.last().unwrap().at) < 3.0);
+            for w in s.windows(2) {
+                let (to_the_side, deeper) = apart(eye, &w[0], &w[1]);
+                assert!((to_the_side > 1.2 || deeper >= SIGN_DEEPER) && w[0].at.distance(w[1].at) > 2.6, "{wide} m: {to_the_side} {deeper}");
+            }
+        }
+        // Straight ahead of the player: a few, one far behind the other.
+        let row: Vec<Sign> = (0..9).map(|i| Sign { at: Vec3::new(3.0, 35.0 + i as f32 * 3.6, 10.0), heading: -0.6 }).collect();
+        let s = spread(&row, Vec3::new(0.0, 0.0, 10.0), 2.5);
+        assert_eq!(s.len(), 3, "{s:?}");
+        assert!(spread(&[], Vec3::ZERO, 2.5).is_empty() && spread(&row[..1], Vec3::ZERO, 2.5).len() == 1);
+    }
+
+    #[test]
+    fn an_arrow_is_never_seen_from_behind_nor_right_beside_the_player() {
+        // Right at a crossing; the arrows face the player who comes from the south.
+        let r = line(&[(0.0, 0.0), (0.0, 200.0), (150.0, 200.0)]);
+        let c = &r.corners(300.0, 200.0)[0];
+        let from = |x: f32, y: f32| c.signs.iter().filter(|s| s.seen(Vec3::new(x, y, 11.5), false)).count();
+        for y in [60.0, 120.0, 165.0] {
+            assert_eq!(from(0.0, y), c.signs.len(), "on the way in, at {y}");
+        }
+        // Through it and on its way out the whole row is gone; beyond it they would point back to the left.
+        assert!(r.place(Vec3::new(12.0, 200.0, 10.0), None).0 < c.until, "{c:?}");
+        assert_eq!(from(30.0, 225.0), 0);
+        // From the other roads: from behind, and the first ones from the side.
+        assert_eq!(from(0.0, 260.0), 0);
+        assert_eq!(from(-60.0, 200.0), 0);
+        for s in &c.signs {
+            let right = wrap_angle(s.heading - core::f32::consts::FRAC_PI_2);
+            let points = look_direction(Rotation { pitch: 0.0, roll: 0.0, yaw: right });
+            for (x, y) in [(0.0, 100.0), (-20.0, 190.0), (6.0, 185.0), (14.0, 200.0), (40.0, 190.0), (-30.0, 230.0)] {
+                let eye = Vec3::new(x, y, 11.5);
+                let to = s.at - eye;
+                if s.seen(eye, true) {
+                    // Its tip is on the right, as they see it.
+                    assert!(to.x * points.y - to.y * points.x < 0.0 && to.length() > SEEN_NEAR, "{eye:?} {s:?}");
+                }
+            }
+            // It doesn't blink: what shows stays a little longer than it takes to come up.
+            let close = s.at - look_direction(Rotation { pitch: 0.0, roll: 0.0, yaw: s.heading }) * (SEEN_NEAR + 1.5);
+            assert!(s.seen(close, true) && !s.seen(close, false));
+        }
+    }
+
     #[test]
     fn a_slanting_corner_and_one_at_the_routes_start_get_their_arrows() {
         // South, then 73 degrees left, as in the user's picture.
@@ -792,5 +1073,45 @@ mod tests {
         }
         assert!(v > 35.0);
         assert_eq!(eased(13.9, 40.0, 0.1), 40.0);
+    }
+
+    #[test]
+    fn two_corners_right_after_each_other_are_two_turns() {
+        // As at -1197, 2003 (2026-12-19, "Turn Left"): left across the other half of the road, and at once
+        // right onto the road beside it. The two added up to nothing, and neither was told.
+        for leg in 12..=40 {
+            for (first, second) in [(90.0f32, 90.0f32), (70.0, 95.0), (80.0, 65.0), (65.0, 120.0)] {
+                for side in [1.0, -1.0] {
+                    let (a, b) = ((90.0 + first).to_radians(), (90.0 + first - second).to_radians());
+                    let p = (leg as f32 * a.cos(), 200.0 + leg as f32 * a.sin());
+                    let way = [(0.0, 0.0), (0.0, 200.0), p, (p.0 + 250.0 * b.cos(), p.1 + 250.0 * b.sin())].map(|p| (p.0 * side, p.1));
+                    let r = line(&way);
+                    let about = alloc::format!("{leg} m, {first} and {second}, {side}");
+                    let one = r.next_bend(r.length() - 100.0, 400.0).expect(&about);
+                    assert!(one.total * side > 40.0 && (r.length() - one.middle - 200.0).abs() < 3.0, "{about}: {one:?}");
+                    let two = r.next_bend(one.end.min(one.middle - STEP), 300.0).expect(&about);
+                    assert!(two.total * side < -40.0 && (one.middle - two.middle - leg as f32).abs() < 3.0, "{about}: {one:?} {two:?}");
+                    assert!(r.next_bend(two.end.min(two.middle - STEP), 200.0).is_none(), "{about}: no more");
+                    // The first one's arrows point its way and none is in the route's own way on.
+                    let c = r.corner(&one, &|_| None).expect(&about);
+                    assert!(c.signs.len() >= 4 && c.degrees * side > 0.0, "{about}: {c:?}");
+                    if one.room.1.is_finite() {
+                        for s in &c.signs {
+                            let off = (0..60).map(|i| r.at(two.middle - i as f32 * 0.5)).map(|q| q.distance(s.at)).fold(f32::INFINITY, f32::min);
+                            assert!(off > 3.0, "{about}: {off} {s:?}");
+                        }
+                    }
+                    let eye = r.at(c.left + 40.0) + Vec3::new(0.0, 0.0, 1.5);
+                    assert!(c.signs.iter().filter(|s| s.seen(eye, false)).count() >= 4, "{about}: {c:?}");
+                    assert!(r.corner(&two, &|_| None).is_some_and(|c| c.signs.len() >= 3), "{about}");
+                }
+            }
+        }
+        // Into the lane beside it is still no turn.
+        let lane = line(&[(0.0, 0.0), (0.0, 200.0), (3.5, 212.0), (3.5, 400.0)]);
+        assert_eq!(lane.next_turn(lane.length()), None);
+        // Nor is a bend of a road that winds a little.
+        let winding = line(&[(0.0, 0.0), (0.0, 200.0), (9.0, 215.0), (9.0, 400.0)]);
+        assert_eq!(winding.next_turn(winding.length()), None);
     }
 }

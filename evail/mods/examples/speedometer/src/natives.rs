@@ -221,3 +221,25 @@ pub fn point_on_road(g: &Game<'_>, at: Vec3) -> Option<bool> {
     // SAFETY: the arguments the NativeDB lists for it.
     Some(unsafe { g.call_by_hash(0x03AC_94F6_EDA4_0B54, &a, 1) }?.bool())
 }
+
+/// Which way the traffic goes on the road nearest to `at`: the place on it the game knows, and the
+/// heading there, radians (GET_CLOSEST_VEHICLE_NODE_WITH_HEADING: coords, out position, out heading,
+/// kind of road, 3.0, false). `None` when there is none near, or the build has no such command.
+pub fn road_way(g: &Game<'_>, at: Vec3) -> Option<(Vec3, f32)> {
+    // Any road, and where the game knows none of that kind the main roads only.
+    [1, 0].into_iter().find_map(|kind| {
+        let (mut pos, mut heading) = ([0f32; 8], [f32::NAN; 4]);
+        let mut a = Args::new();
+        a.vec3(at).ptr(pos.as_mut_ptr().cast_const()).ptr(heading.as_mut_ptr().cast_const()).i32(kind).f32(3.0).bool(false);
+        // SAFETY: the arguments the NativeDB lists; both places written to live through the call and
+        // are larger than what is written.
+        let found = unsafe { g.call_by_hash(0x34DB_CCAB_DC30_02B3, &a, 1) }?.bool();
+        // SAFETY: just written by the command, or as they were.
+        let (pos, heading) = unsafe { (core::ptr::read_volatile(&pos), core::ptr::read_volatile(&heading)[0]) };
+        let near = |p: &Vec3| (p.x - at.x).abs() < 100.0 && (p.y - at.y).abs() < 100.0 && (p.z - at.z).abs() < 40.0;
+        // A vector is packed as arguments are, or in three cells of eight bytes.
+        let node = [Vec3::new(pos[0], pos[1], pos[2]), Vec3::new(pos[0], pos[2], pos[4])].into_iter().find(near)?;
+        let heading = if heading.abs() > 6.5 { heading.to_radians() } else { heading };
+        (found && heading.is_finite()).then_some((node, heading))
+    })
+}

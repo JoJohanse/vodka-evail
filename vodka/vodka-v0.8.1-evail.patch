@@ -151,10 +151,10 @@ index 406490a..2d34c0a 100644
  mod places;
 diff --git a/crates/larp-gpu/src/overlay/evail.rs b/crates/larp-gpu/src/overlay/evail.rs
 new file mode 100644
-index 0000000..e1f75a3
+index 0000000..f4f624d
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/evail.rs
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,723 @@
 +//! Evail's DriveHUD, drawn over the completed back buffer: a gauge for the player's vehicle
 +//! (`gauge.rs`) and the mod's small menu above it, both on the glass of the title's own map
 +//! (`glass.rs`). The mod inside the title says what they show (`larp_hle`'s `gameinput/evail.rs`).
@@ -173,7 +173,7 @@ index 0000000..e1f75a3
 +
 +use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 +use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-+use std::time::Instant;
++use std::time::{Duration, Instant};
 +
 +use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 +use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -196,6 +196,10 @@ index 0000000..e1f75a3
 +/// The place and size of both (the menu's Position and Size rows) as the mod writes them
 +/// ([`set_gauge_layout`]); 0: lower right, normal size.
 +static SPEED_LAYOUT: AtomicU32 = AtomicU32::new(0);
++/// How many readings the gauge has been given, and how many times it was hidden (a picture begun
++/// before that is not kept).
++static SPEED_GIVEN: AtomicU64 = AtomicU64::new(0);
++static SPEED_HIDDEN: AtomicU64 = AtomicU64::new(0);
 +/// Wakes the gauge's drawing thread.
 +static GAUGE_DRAWER: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
 +
@@ -221,6 +225,7 @@ index 0000000..e1f75a3
 +/// Shows a gauge from the next present on.
 +pub fn show_gauge(g: gauge::Gauge) {
 +    *held(&SPEED) = Some((next_number(), g));
++    SPEED_GIVEN.fetch_add(1, Ordering::Relaxed);
 +    wake_gauge_drawer();
 +    SPEED_SHOWN.store(true, Ordering::Release);
 +}
@@ -228,6 +233,7 @@ index 0000000..e1f75a3
 +/// Shows no gauge from the next present on.
 +pub fn hide_speed() {
 +    SPEED_SHOWN.store(false, Ordering::Release);
++    SPEED_HIDDEN.fetch_add(1, Ordering::AcqRel);
 +    *held(&SPEED) = None;
 +    *held(&SPEED_DRAWN) = None;
 +}
@@ -396,9 +402,15 @@ index 0000000..e1f75a3
 +    let tx = GAUGE_DRAWER.get_or_init(|| {
 +        let (tx, rx) = std::sync::mpsc::channel::<()>();
 +        let spawned = std::thread::Builder::new().name("evail-gauge".into()).spawn(move || {
++            before_the_title();
++            let mut pace = Pace::default();
 +            while rx.recv().is_ok() {
 +                while rx.try_recv().is_ok() {}
-+                draw_newest_gauge();
++                if let Some(took) = draw_newest_gauge() {
++                    pace.drawn(took, Instant::now());
++                    // What came meanwhile is drawn after this, the newest of it.
++                    std::thread::sleep(rest(took));
++                }
 +            }
 +        });
 +        if let Err(e) = spawned {
@@ -409,23 +421,79 @@ index 0000000..e1f75a3
 +    let _ = tx.send(());
 +}
 +
-+/// Draws the newest gauge, unless it is drawn already at this height; kept only if it is still
-+/// the newest when done.
-+fn draw_newest_gauge() {
++/// Puts the gauge's thread before the title's many: it has a few milliseconds of work at a time, and
++/// a title that keeps every core busy would leave the gauge standing.
++fn before_the_title() {
++    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
++    // SAFETY: the calling thread's own pseudo handle, always valid.
++    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
++}
++
++/// How long the gauge's thread rests after a picture that `took` so long: it never keeps more than a
++/// third of one core busy, and a slow processor gets fewer pictures, but steady ones.
++fn rest(took: Duration) -> Duration {
++    (took * 2).min(Duration::from_millis(150))
++}
++
++/// How often the gauge is drawn, for the log: after the first ten seconds of it, then now and then.
++#[derive(Default)]
++struct Pace {
++    since: Option<(Instant, u64)>,
++    told: bool,
++    pictures: u32,
++    work: Duration,
++    longest: Duration,
++}
++
++impl Pace {
++    fn drawn(&mut self, took: Duration, now: Instant) {
++        let given = SPEED_GIVEN.load(Ordering::Relaxed);
++        let (from, before) = *self.since.get_or_insert((now, given));
++        self.pictures += 1;
++        self.work += took;
++        self.longest = self.longest.max(took);
++        let passed = now.duration_since(from);
++        if passed < Duration::from_secs(if self.told { 300 } else { 10 }) {
++            return;
++        }
++        let ms = |d: Duration| (d.as_secs_f32() * 10_000.0).round() / 10.0;
++        tracing::info!(
++            "evail: the speedometer: {} pictures of {} readings in {} s, {} ms each, the longest {} ms, at {} lines",
++            self.pictures,
++            given - before,
++            passed.as_secs(),
++            ms(self.work / self.pictures),
++            ms(self.longest),
++            Layout::now().drawn_height(SPEED_OUT_H.load(Ordering::Relaxed)),
++        );
++        *self = Pace { told: true, ..Pace::default() };
++    }
++}
++
++/// Draws the newest gauge, unless it is drawn already at this height, and says how long that took.
++/// It is kept also when there are newer numbers by then: they come faster than a busy processor
++/// draws, and waiting for a picture nothing came after left the gauge standing for seconds
++/// (2026-12-19). Not when the gauge was hidden meanwhile, or its size is another now.
++fn draw_newest_gauge() -> Option<Duration> {
 +    let out_h = SPEED_OUT_H.load(Ordering::Relaxed);
 +    if out_h == 0 {
-+        return;
++        return None;
 +    }
-+    let Some((number, g)) = held(&SPEED).clone() else { return };
++    let hidden = SPEED_HIDDEN.load(Ordering::Acquire);
++    let (number, g) = held(&SPEED).clone()?;
 +    let drawn_h = Layout::now().drawn_height(out_h);
 +    if held(&SPEED_DRAWN).as_ref().is_some_and(|(n, h, _)| *n == number && *h == drawn_h) {
-+        return;
++        return None;
 +    }
-+    let Some(picture) = gauge::render(&g, drawn_h) else { return };
-+    let newest = held(&SPEED).as_ref().map(|(n, _)| *n);
-+    if newest == Some(number) {
-+        *held(&SPEED_DRAWN) = Some((number, drawn_h, Arc::new(picture)));
++    let begun = Instant::now();
++    let picture = gauge::render(&g, drawn_h)?;
++    let took = begun.elapsed();
++    let mut drawn = held(&SPEED_DRAWN);
++    let same_size = Layout::now().drawn_height(SPEED_OUT_H.load(Ordering::Relaxed)) == drawn_h;
++    if SPEED_HIDDEN.load(Ordering::Acquire) == hidden && same_size {
++        *drawn = Some((number, drawn_h, Arc::new(picture)));
 +    }
++    Some(took)
 +}
 +
 +/// The gauge's distance from the edges, as the minimap's from the lower left (at 1440p).
@@ -659,6 +727,52 @@ index 0000000..e1f75a3
 +            keys: vec![("Enter".into(), "select".into()), ("Tab".into(), "set key".into()), ("F4".into(), "close".into())],
 +            ..ListMenu::default()
 +        }
++    }
++
++    /// New numbers all the time, faster than they can be drawn: the gauge keeps up all the same, and
++    /// what it shows once it is hidden is nothing (2026-12-19: it stood still for seconds).
++    #[test]
++    fn the_gauge_moves_while_the_numbers_do() {
++        SPEED_OUT_H.store(2160, Ordering::Relaxed);
++        let from = Instant::now();
++        let (mut kmh, mut seen, mut last) = (0, Vec::new(), from);
++        while from.elapsed() < Duration::from_secs(3) {
++            kmh = (kmh + 1) % 290;
++            show_gauge(Gauge { kmh, rpm: Some(1000 + kmh * 20), ..tallest() });
++            std::thread::sleep(Duration::from_micros(500));
++            let number = held(&SPEED_DRAWN).as_ref().map(|d| d.0);
++            if number.is_some() && seen.last() != Some(&number) {
++                seen.push(number);
++                last = Instant::now();
++            }
++        }
++        println!("{} pictures of {kmh}+ readings in 3 s", seen.len());
++        assert!(seen.len() >= 6, "only {} pictures in 3 s", seen.len());
++        assert!(last.elapsed() < Duration::from_millis(1000), "it stopped");
++        hide_speed();
++        std::thread::sleep(Duration::from_millis(400));
++        assert!(held(&SPEED_DRAWN).is_none(), "an old picture after it was hidden");
++        SPEED_OUT_H.store(0, Ordering::Relaxed);
++    }
++
++    /// What one picture costs, the standard gauge with its keys (with --nocapture).
++    #[test]
++    fn what_a_picture_costs() {
++        for height in [1080, 1440, 2160] {
++            let g = |kmh| Gauge { kmh, ..tallest() };
++            let _ = gauge::render(&g(1), height);
++            let from = Instant::now();
++            for kmh in 0..20 {
++                assert!(gauge::render(&g(kmh), height).is_some());
++            }
++            println!("{height} lines: {:.1} ms a picture", from.elapsed().as_secs_f32() * 1000.0 / 20.0);
++        }
++    }
++
++    #[test]
++    fn the_gauges_thread_rests_twice_as_long_as_it_works() {
++        assert_eq!(rest(Duration::from_millis(4)), Duration::from_millis(8));
++        assert_eq!(rest(Duration::from_secs(1)), Duration::from_millis(150));
 +    }
 +
 +    #[test]
