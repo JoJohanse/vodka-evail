@@ -42,8 +42,9 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
   (Drink, Throw, Put away, phone buttons), the speedometer fades toward its right side
   and the choices are drawn on top of it. When a whole card or message covers the corner, it goes
   away until that is gone.
-- **Readable in races**: while a race shows its lap, place and time in the lower right corner, the
-  speedometer stands whole right above them, and goes back down after the race.
+- **Readable in races and phone calls**: while a race shows its lap, place and time in the lower right
+  corner, or a call shows its card there, the speedometer stands whole right above them, and goes back
+  down after it.
 - **Hidden in cutscenes**, with the key panel, and back when the cutscene is over.
 - **Hidden in first person**, where the vehicle has a dashboard of its own. You can turn this off.
 - **Clean screen**: hides everything the mod draws, for pictures and video. Give it your own key with Tab.
@@ -137,8 +138,8 @@ is open, the game gets neither the keyboard nor the controller.
 ## Known limits
 
 - When the game renders its interface straight into a **4K (2160p) picture**, the speedometer cannot
-  see what the game shows there: it stays as it is, on top of the game's choices and a race's lap and
-  time, and hides while the vehicle menu is held open.
+  see what the game shows there: it stays as it is, on top of the game's choices, a race's lap and
+  time and a call's card, and hides while the vehicle menu is held open.
 
 ## Credits
 

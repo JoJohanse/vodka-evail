@@ -36,13 +36,13 @@ The DriveHUD version written into the download's name and text.
 .\build.ps1 -Game "D:\GTA VI\game_scarlett_master.exe"
 
 .EXAMPLE
-.\build.ps1 -Release -Version v1.3.2
+.\build.ps1 -Release -Version v1.3.3
 #>
 param(
     [string]$Game,
     [string]$VodkaTag = 'v0.8.1',
     [switch]$Release,
-    [string]$Version = 'v1.3.2'
+    [string]$Version = 'v1.3.3'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot

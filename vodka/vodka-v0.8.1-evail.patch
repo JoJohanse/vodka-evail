@@ -151,10 +151,10 @@ index 406490a..2d34c0a 100644
  mod places;
 diff --git a/crates/larp-gpu/src/overlay/evail.rs b/crates/larp-gpu/src/overlay/evail.rs
 new file mode 100644
-index 0000000..f4f624d
+index 0000000..068406b
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/evail.rs
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,732 @@
 +//! Evail's DriveHUD, drawn over the completed back buffer: a gauge for the player's vehicle
 +//! (`gauge.rs`) and the mod's small menu above it, both on the glass of the title's own map
 +//! (`glass.rs`). The mod inside the title says what they show (`larp_hle`'s `gameinput/evail.rs`).
@@ -290,7 +290,7 @@ index 0000000..f4f624d
 +}
 +
 +/// How far up the speedometer standing at the line `y` can go on an output `height` tall, to stand
-+/// above what a race shows ([`clear`]): only from the lower right corner, where that is.
++/// above what a race or a call shows ([`clear`]): only from the lower right corner, where that is.
 +fn lift_room(y: u32, height: u32, l: Layout) -> u32 {
 +    if l.spot != Spot::LowerRight {
 +        return 0;
@@ -402,31 +402,36 @@ index 0000000..f4f624d
 +    let tx = GAUGE_DRAWER.get_or_init(|| {
 +        let (tx, rx) = std::sync::mpsc::channel::<()>();
 +        let spawned = std::thread::Builder::new().name("evail-gauge".into()).spawn(move || {
-+            before_the_title();
 +            let mut pace = Pace::default();
++            let mut painter = gauge::Painter::default();
 +            while rx.recv().is_ok() {
 +                while rx.try_recv().is_ok() {}
-+                if let Some(took) = draw_newest_gauge() {
++                if let Some(took) = draw_newest_gauge(&mut painter) {
 +                    pace.drawn(took, Instant::now());
 +                    // What came meanwhile is drawn after this, the newest of it.
 +                    std::thread::sleep(rest(took));
 +                }
 +            }
 +        });
-+        if let Err(e) = spawned {
-+            tracing::warn!("overlay: no thread for the speedometer: {e}");
++        match spawned {
++            Ok(thread) => before_the_title(&thread),
++            Err(e) => tracing::warn!("overlay: no thread for the speedometer: {e}"),
 +        }
 +        tx
 +    });
 +    let _ = tx.send(());
 +}
 +
-+/// Puts the gauge's thread before the title's many: it has a few milliseconds of work at a time, and
-+/// a title that keeps every core busy would leave the gauge standing.
-+fn before_the_title() {
-+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-+    // SAFETY: the calling thread's own pseudo handle, always valid.
-+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
++/// Puts the gauge's thread before the title's many: it has less than a millisecond of work at a time, and
++/// a title that keeps every core busy would leave the gauge standing. One step above the most the
++/// title's threads get on a processor of 12 threads or fewer (`larp_hle`'s `placement`: above normal):
++/// among equals it waits for its turn behind all of them (2026-12-20). Told from here, as it may not
++/// get to run at all before that.
++fn before_the_title(thread: &std::thread::JoinHandle<()>) {
++    use std::os::windows::io::AsRawHandle;
++    use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_HIGHEST};
++    // SAFETY: the thread's own handle, open as long as `thread` is.
++    unsafe { SetThreadPriority(thread.as_raw_handle().cast(), THREAD_PRIORITY_HIGHEST) };
 +}
 +
 +/// How long the gauge's thread rests after a picture that `took` so long: it never keeps more than a
@@ -474,7 +479,7 @@ index 0000000..f4f624d
 +/// It is kept also when there are newer numbers by then: they come faster than a busy processor
 +/// draws, and waiting for a picture nothing came after left the gauge standing for seconds
 +/// (2026-12-19). Not when the gauge was hidden meanwhile, or its size is another now.
-+fn draw_newest_gauge() -> Option<Duration> {
++fn draw_newest_gauge(painter: &mut gauge::Painter) -> Option<Duration> {
 +    let out_h = SPEED_OUT_H.load(Ordering::Relaxed);
 +    if out_h == 0 {
 +        return None;
@@ -486,12 +491,12 @@ index 0000000..f4f624d
 +        return None;
 +    }
 +    let begun = Instant::now();
-+    let picture = gauge::render(&g, drawn_h)?;
++    let picture = painter.draw(&g, drawn_h)?;
 +    let took = begun.elapsed();
 +    let mut drawn = held(&SPEED_DRAWN);
 +    let same_size = Layout::now().drawn_height(SPEED_OUT_H.load(Ordering::Relaxed)) == drawn_h;
 +    if SPEED_HIDDEN.load(Ordering::Acquire) == hidden && same_size {
-+        *drawn = Some((number, drawn_h, Arc::new(picture)));
++        *drawn = Some((number, drawn_h, picture));
 +    }
 +    Some(took)
 +}
@@ -668,7 +673,7 @@ index 0000000..f4f624d
 +    if way.gone() {
 +        return None;
 +    }
-+    // Above what a race shows, unless the small menu stands there.
++    // Above what a race or a call shows, unless the small menu stands there.
 +    let lift = if way.lift > 0.0 && !menu_shown() { (way.lift * height as f32).round() as u32 } else { 0 };
 +    let (x, y) = speed_at((width, height), picture.size.into(), Layout::now());
 +    put(host, list, back, format, [width, height], picture, (x, y.saturating_sub(lift)), way, GAUGE)
@@ -755,17 +760,21 @@ index 0000000..f4f624d
 +        SPEED_OUT_H.store(0, Ordering::Relaxed);
 +    }
 +
-+    /// What one picture costs, the standard gauge with its keys (with --nocapture).
++    /// What one picture costs, the standard gauge with its keys (with --nocapture): the first, and
++    /// those after it.
 +    #[test]
 +    fn what_a_picture_costs() {
 +        for height in [1080, 1440, 2160] {
-+            let g = |kmh| Gauge { kmh, ..tallest() };
-+            let _ = gauge::render(&g(1), height);
++            let g = |kmh| Gauge { kmh, rpm: Some(1000 + 30 * kmh), ..tallest() };
++            let mut painter = gauge::Painter::default();
 +            let from = Instant::now();
-+            for kmh in 0..20 {
-+                assert!(gauge::render(&g(kmh), height).is_some());
++            assert!(painter.draw(&g(60), height).is_some());
++            let first = from.elapsed();
++            let from = Instant::now();
++            for kmh in 61..161 {
++                assert!(painter.draw(&g(kmh), height).is_some());
 +            }
-+            println!("{height} lines: {:.1} ms a picture", from.elapsed().as_secs_f32() * 1000.0 / 20.0);
++            println!("{height} lines: the first {:.1} ms, then {:.2} ms a picture", first.as_secs_f32() * 1000.0, from.elapsed().as_secs_f32() * 10.0);
 +        }
 +    }
 +
@@ -880,10 +889,10 @@ index 0000000..f4f624d
 +}
 diff --git a/crates/larp-gpu/src/overlay/evail/canvas.rs b/crates/larp-gpu/src/overlay/evail/canvas.rs
 new file mode 100644
-index 0000000..e6ec497
+index 0000000..9bb63c5
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/evail/canvas.rs
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,332 @@
 +//! Text drawn with Windows' own text drawing (GDI, anti-aliased) as a mask, for the gauge and the
 +//! menu (`gauge.rs`). Ported from Darner's `darner-gpu/src/host/font.rs` (GPL-3.0-or-later, as
 +//! larp).
@@ -1008,7 +1017,7 @@ index 0000000..e6ec497
 +}
 +
 +/// A text as it is drawn: its height in pixels, bold or not.
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 +pub(super) struct Face {
 +    pub(super) px: u32,
 +    pub(super) bold: bool,
@@ -1084,13 +1093,6 @@ index 0000000..e6ec497
 +        unsafe {
 +            GdiFlush();
 +            std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize * 4)
-+        }
-+    }
-+
-+    pub(super) fn clear(&mut self, (r, g, b): Rgb) {
-+        let px = [b, g, r, 0xFF];
-+        for chunk in self.pixels_mut().chunks_exact_mut(4) {
-+            chunk.copy_from_slice(&px);
 +        }
 +    }
 +
@@ -1225,10 +1227,10 @@ index 0000000..e6ec497
 +}
 diff --git a/crates/larp-gpu/src/overlay/evail/clear.rs b/crates/larp-gpu/src/overlay/evail/clear.rs
 new file mode 100644
-index 0000000..46d6415
+index 0000000..3969f40
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/evail/clear.rs
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,784 @@
 +//! Lets the game's own choices show where Evail's speedometer stands (2026-12-16): what the game
 +//! writes in the lower right corner, for what one holds in the hand, a car or a race, came up
 +//! behind the gauge.
@@ -1243,7 +1245,9 @@ index 0000000..46d6415
 +//!
 +//! In a race the lap, the place and the time stand there for minutes, and the speed is what one
 +//! wants to see: the gauge goes up and stands whole above them. They are told from the choices by
-+//! the place's solid plate, as wide as no keycap and taller than any line of text.
++//! the place's solid plate, as wide as no keycap and taller than any line of text. A call's card lies
++//! there for a minute or more, as wide as the gauge and wider but low: the gauge slides up above that
++//! one too (2026-12-20), and does not fade for it.
 +//!
 +//! With one plane (a 4K output) the title lays its interface over the picture itself: there is
 +//! nothing to look at, and the gauge stays as it is, on top.
@@ -1287,6 +1291,14 @@ index 0000000..46d6415
 +const PLATE_WIDE: f32 = 0.1;
 +/// So many such rows in a row make a plate.
 +const PLATE_TALL: f32 = 0.035;
++/// A card across the whole gauge has the gauge above it up to this height over the gauge's bottom
++/// line (a call's is 110 of 1440 lines); a taller one covers it (a car's card, the phone).
++const CARD_LOW: f32 = 0.13;
++/// A row of a card is drawn over from the left on, without a gap, for so much of the gauge's width (a
++/// line of text has its gaps), and so many of those read in a row make one: a card that comes up from
++/// below is one from the start.
++const CARD_WIDE: f32 = 0.8;
++const CARD_ROWS: usize = 4;
 +/// What is this close above the plate belongs to it.
 +const PLATE_NEAR: f32 = 0.02;
 +/// So many texels read make a row count as drawn on.
@@ -1299,6 +1311,9 @@ index 0000000..46d6415
 +/// goes down (the lap blinks, a message comes between).
 +const LIFT_TAKES: f32 = 0.45;
 +const DOWN_AFTER: Duration = Duration::from_secs(2);
++/// For so many looks the gauge does not fade for what it may be about to go above: a card takes a
++/// moment to come up, and where its top ends is not known before.
++const RISING_LOOKS: u32 = 8;
 +
 +/// How the gauge is faded for this present: `fade` toward its right side (0 not, 1 as far as it
 +/// goes), `all` how much of it goes (0 the right side, 1 the whole gauge), `lift` how far above its
@@ -1318,12 +1333,13 @@ index 0000000..46d6415
 +}
 +
 +/// A row of what a look found: how many of its texels are drawn on, how many of those in the
-+/// gauge's left third, and whether a plate goes through it.
++/// gauge's left third, and whether a plate goes through it, or a card across all of the gauge.
 +#[derive(Clone, Copy, Debug, PartialEq)]
 +struct Row {
 +    shows: u16,
 +    left: u16,
 +    plate: bool,
++    card: bool,
 +}
 +
 +/// What a look found: the rows read, from the top; the gauge's own place is the lowest `home` of
@@ -1347,13 +1363,16 @@ index 0000000..46d6415
 +        (rows.iter().map(|r| usize::from(r.shows)).sum(), left as f32 / (self.third * self.home).max(1) as f32)
 +    }
 +
-+    /// How far up the gauge has to go to stand above a race's lap, place and time; 0 without them.
-+    fn race(&self) -> f32 {
++    /// How far up the gauge has to go to stand above a race's lap, place and time, or above a call's
++    /// card; 0 without them.
++    fn above(&self) -> f32 {
 +        let plate = (PLATE_TALL * self.tall) as usize;
-+        let mut run = 0;
++        let (mut run, mut card) = (0, 0);
 +        let Some(mut top) = (0..self.rows.len()).rev().find(|&i| {
-+            run = if self.rows[i].plate { run + 1 } else { 0 };
-+            run >= plate.max(1)
++            let r = self.rows[i];
++            run = if r.plate || r.card { run + 1 } else { 0 };
++            card = if r.card { card + 1 } else { 0 };
++            run >= plate.max(1) || card >= CARD_ROWS
 +        }) else {
 +            return 0.0;
 +        };
@@ -1369,8 +1388,12 @@ index 0000000..46d6415
 +                }
 +            }
 +        }
++        let high = (self.rows.len() - top) as f32 / self.tall;
++        if high > CARD_LOW && self.rows[top..].iter().any(|r| r.card) {
++            return 0.0;
++        }
 +        let room = (self.rows.len() - self.home) as f32 / self.tall;
-+        ((self.rows.len() - top) as f32 / self.tall + ABOVE).min(room)
++        (high + ABOVE).min(room)
 +    }
 +}
 +
@@ -1394,8 +1417,11 @@ index 0000000..46d6415
 +    /// How far up it stands: from where to where it goes, and how much of the way is done.
 +    lift: [f32; 2],
 +    lifted: f32,
-+    /// Looks in a row that wanted it further up, and since when they want it further down.
++    /// Looks in a row that wanted it further up, those of them that wanted it as far as the last,
++    /// how far that was, and since when they want it further down.
++    rising: u32,
 +    higher: u32,
++    wanted: f32,
 +    lower_since: Option<Instant>,
 +    /// The last look's answer.
 +    heard: Option<Instant>,
@@ -1415,7 +1441,9 @@ index 0000000..46d6415
 +            clear_since: None,
 +            lift: [0.0; 2],
 +            lifted: 1.0,
++            rising: 0,
 +            higher: 0,
++            wanted: 0.0,
 +            lower_since: None,
 +            heard: None,
 +            at: None,
@@ -1435,7 +1463,13 @@ index 0000000..46d6415
 +            (self.lift, self.lifted) = ([want; 2], 1.0);
 +            return;
 +        }
-+        self.higher = if want > to + SAME_LIFT { self.higher + 1 } else { 0 };
++        if want > to + SAME_LIFT {
++            self.rising += 1;
++            self.higher = if (want - self.wanted).abs() <= SAME_LIFT { self.higher + 1 } else { 1 };
++        } else {
++            (self.rising, self.higher) = (0, 0);
++        }
++        self.wanted = want;
 +        if want < to - SAME_LIFT {
 +            self.lower_since.get_or_insert(now);
 +        } else {
@@ -1443,7 +1477,7 @@ index 0000000..46d6415
 +        }
 +        if self.higher >= FOUND_LOOKS || self.lower_since.is_some_and(|at| now.duration_since(at) >= DOWN_AFTER) {
 +            (self.lift, self.lifted) = ([self.lift_now(), want], 0.0);
-+            (self.higher, self.lower_since) = (0, None);
++            (self.rising, self.higher, self.lower_since) = (0, 0, None);
 +        }
 +    }
 +
@@ -1451,7 +1485,10 @@ index 0000000..46d6415
 +    fn hear(&mut self, seen: &Seen, now: Instant) {
 +        let first = self.heard.is_none();
 +        self.heard = Some(now);
-+        self.hear_lift(seen.race(), first, now);
++        self.hear_lift(seen.above(), first, now);
++        if (1..=RISING_LOOKS).contains(&self.rising) {
++            return;
++        }
 +        // Where it goes is what counts, not where it is on the way.
 +        let (texels, left) = seen.over(self.lift[1]);
 +        if texels >= ENOUGH {
@@ -1508,7 +1545,7 @@ index 0000000..46d6415
 +        let (was, stood) = (motion.away, motion.lift[1]);
 +        motion.hear(&seen, now);
 +        if motion.lift[1] != stood {
-+            tracing::info!(from = stood, to = motion.lift[1], "evail: the speedometer goes above what a race shows, or back down");
++            tracing::info!(from = stood, to = motion.lift[1], "evail: the speedometer goes above what the game shows there, or back down");
 +        }
 +        if motion.away != was {
 +            let (texels, left) = seen.over(motion.lift[1]);
@@ -1615,7 +1652,7 @@ index 0000000..46d6415
 +        .take(height as usize)
 +        .step_by(STRIDE)
 +        .map(|row| {
-+            let mut r = Row { shows: 0, left: 0, plate: false };
++            let mut r = Row { shows: 0, left: 0, plate: false, card: false };
 +            let (mut run, mut longest, mut at_left) = (0usize, 0usize, false);
 +            for (i, texel) in row[..width as usize * 4].chunks_exact(4).step_by(STRIDE).enumerate() {
 +                let alpha = if ten_bit { u32::from(texel[3] >> 6) * 85 } else { u32::from(texel[3]) };
@@ -1630,6 +1667,7 @@ index 0000000..46d6415
 +                at_left |= i < across / 10;
 +            }
 +            r.plate = longest >= wide && !at_left;
++            r.card = at_left && longest as f32 >= CARD_WIDE * across as f32;
 +            r
 +        })
 +        .collect();
@@ -1768,6 +1806,11 @@ index 0000000..46d6415
 +        look(&[[2100, 900, 2518, 1403]])
 +    }
 +
++    /// A call's card, measured in a picture of one (2026-12-20), its top at `top` (1293 once it is up).
++    fn call(top: u32) -> Seen {
++        look(&[[1990, top, 2514, 1399]])
++    }
++
 +    /// A race, measured in a picture of one (2026-12-16): the lap and its plate, the place's plate,
 +    /// the time's digits.
 +    fn race_with(more: &[[u32; 4]]) -> Seen {
@@ -1883,18 +1926,18 @@ index 0000000..46d6415
 +    }
 +
 +    #[test]
-+    fn only_a_race_lifts_the_gauge() {
++    fn a_race_lifts_the_gauge_and_choices_do_not() {
 +        for (what, seen) in [("nothing", nothing()), ("choices", choices()), ("a card", card())] {
-+            assert_eq!(seen.race(), 0.0, "{what}");
++            assert_eq!(seen.above(), 0.0, "{what}");
 +        }
 +        let race = race_with(&[]);
-+        let at = bottom(race.race());
++        let at = bottom(race.above());
 +        assert!((1133.0..=1141.0).contains(&at), "just above the lap (1149): {at}");
-+        assert_eq!(race.over(race.race()).0, 0, "nothing over it there");
++        assert_eq!(race.over(race.above()).0, 0, "nothing over it there");
 +        // Choices well above the race's lines are no part of them.
 +        let more = race_with(&[[2290, 1070, 2455, 1098], [2470, 1066, 2506, 1102]]);
-+        assert_eq!(more.race(), race.race());
-+        assert!(more.over(more.race()).0 >= ENOUGH, "and it fades for them up there");
++        assert_eq!(more.above(), race.above());
++        assert!(more.over(more.above()).0 >= ENOUGH, "and it fades for them up there");
 +    }
 +
 +    #[test]
@@ -1903,7 +1946,7 @@ index 0000000..46d6415
 +        m.step(now);
 +        assert_eq!(run(&mut m, &mut now, 900, &nothing()), Way::default());
 +        let race = race_with(&[]);
-+        let up = race.race();
++        let up = race.above();
 +        let mut most = 0.0f32;
 +        for _ in 0..8 {
 +            most = most.max(run(&mut m, &mut now, 100, &race).fade);
@@ -1917,20 +1960,67 @@ index 0000000..46d6415
 +    }
 +
 +    #[test]
++    fn a_call_lifts_the_gauge_just_above_its_card() {
++        let seen = call(1293);
++        let at = bottom(seen.above());
++        assert!((1277.0..=1285.0).contains(&at), "just above the card (1293): {at}");
++        assert_eq!(seen.over(seen.above()).0, 0, "nothing over it there");
++        // As wide, but up over most of the gauge: that one covers it.
++        assert_eq!(call(1180).above(), 0.0);
++        // A long line of text is no card, with its gaps between the words.
++        let words = look(&[[2150, 1369, 2240, 1397], [2248, 1369, 2330, 1397], [2338, 1369, 2455, 1397], [2470, 1365, 2506, 1401]]);
++        assert_eq!(words.above(), 0.0);
++        assert!(words.over(0.0).0 >= ENOUGH);
++    }
++
++    #[test]
++    fn it_slides_up_for_a_call_without_fading_and_down_after() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        m.step(now);
++        assert_eq!(run(&mut m, &mut now, 900, &nothing()), Way::default());
++        // The card comes up over a quarter of a second, then stands for a while.
++        let mut most = 0.0f32;
++        for top in [1380, 1350, 1325, 1305, 1296] {
++            most = most.max(run(&mut m, &mut now, 50, &call(top)).fade);
++        }
++        let card = call(1293);
++        for _ in 0..8 {
++            most = most.max(run(&mut m, &mut now, 100, &card).fade);
++        }
++        assert_eq!(most, WHOLE, "it does not fade on its way");
++        let way = run(&mut m, &mut now, 3000, &card);
++        assert!((way.lift - card.above()).abs() <= SAME_LIFT, "{way:?}");
++        assert_eq!((way.fade, way.all), (WHOLE, 0.0));
++        assert_eq!(run(&mut m, &mut now, 3500, &nothing()), Way::default(), "down again after the call");
++    }
++
++    #[test]
++    fn a_card_that_grows_over_the_gauge_still_covers_it() {
++        let (mut m, mut now) = (Motion::new(), Instant::now());
++        m.step(now);
++        run(&mut m, &mut now, 900, &nothing());
++        for top in [1380, 1300, 1220, 1140, 1060, 980] {
++            run(&mut m, &mut now, 50, &call(top));
++        }
++        let way = run(&mut m, &mut now, 900, &card());
++        assert!(way.gone() && way.lift == 0.0, "{way:?}");
++    }
++
++    #[test]
 +    fn it_comes_up_above_a_race_at_once() {
 +        let (mut m, mut now) = (Motion::new(), Instant::now());
 +        m.step(now);
 +        let race = race_with(&[]);
-+        assert_eq!(run(&mut m, &mut now, 60, &race).lift, race.race(), "no way to go: it was hidden");
++        assert_eq!(run(&mut m, &mut now, 60, &race).lift, race.above(), "no way to go: it was hidden");
 +        assert_eq!(run(&mut m, &mut now, 900, &race).fade, WHOLE);
 +    }
 +}
 diff --git a/crates/larp-gpu/src/overlay/evail/gauge.rs b/crates/larp-gpu/src/overlay/evail/gauge.rs
 new file mode 100644
-index 0000000..bb6baad
+index 0000000..043c8db
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/evail/gauge.rs
-@@ -0,0 +1,1474 @@
+@@ -0,0 +1,1332 @@
 +//! Evail's speedometer, second version (2026-12-14; styled like the map, only in vehicles, a
 +//! different dial for each kind of vehicle, with the gear).
 +//!
@@ -1940,14 +2030,20 @@ index 0000000..bb6baad
 +//! (D, R, or the number when the game tells it); motorcycles a speed number and a segment bar;
 +//! bicycles a small plate; boats and jet skis knots, km/h and a compass tape like the game's own;
 +//! helicopters and planes knots, height above the ground, climb and the compass.
-+//! Drawn on the processor at the output's size (1440p is the design size), once per change.
++//! Drawn on the processor at the output's size (1440p is the design size), once per change and only
++//! where something changed (`layer.rs`).
 +
 +use std::f32::consts::PI;
 +
-+use super::canvas::{Canvas, Face};
++use std::sync::Arc;
 +
++use super::canvas::Face;
++
++mod layer;
 +pub mod route;
 +mod styles;
++
++use layer::{cover, Layer, Pen, Sheet};
 +
 +/// What the trainer reported (`larp_hle`'s Evail bridge reads it off the shared page), rounded
 +/// to what the gauge shows, so equal readings draw nothing new.
@@ -2078,262 +2174,6 @@ index 0000000..bb6baad
 +    }
 +}
 +
-+/// A picture with premultiplied alpha that shapes are laid over.
-+#[derive(Clone)]
-+struct Layer {
-+    w: i32,
-+    h: i32,
-+    /// [`Rgba::glass`], 0 to 1.
-+    glass: Vec<[f32; 4]>,
-+    px: Vec<[f32; 4]>,
-+}
-+
-+fn cover(d: f32) -> f32 {
-+    (0.5 - d).clamp(0.0, 1.0)
-+}
-+
-+impl Layer {
-+    fn new(w: u32, h: u32) -> Layer {
-+        Layer { w: w as i32, h: h as i32, px: vec![[0.0; 4]; (w * h) as usize], glass: vec![[0.0; 4]; (w * h) as usize] }
-+    }
-+
-+    fn put(&mut self, x: i32, y: i32, c: Col, a: f32) {
-+        if a <= 0.0 || x < 0 || y < 0 || x >= self.w || y >= self.h {
-+            return;
-+        }
-+        let a = a.min(1.0);
-+        let p = &mut self.px[(y * self.w + x) as usize];
-+        for i in 0..3 {
-+            p[i] = c[i] * a + p[i] * (1.0 - a);
-+        }
-+        p[3] = a + p[3] * (1.0 - a);
-+        let ink = f32::from(u8::from(c == INK || c == INK_SOFT));
-+        let g = &mut self.glass[(y * self.w + x) as usize];
-+        g[3] = ink * a + g[3] * (1.0 - a);
-+    }
-+
-+    /// The map's glass over `r`: its roads' colour, or its land's (`land`), in its light frame.
-+    fn plate(&mut self, r: (f32, f32, f32, f32), k: f32, land: f32) {
-+        let (x0, y0, x1, y1) = r;
-+        let radius = (MAP_CORNER * k).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0);
-+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-+        let (hx, hy) = ((x1 - x0) / 2.0 - radius, (y1 - y0) / 2.0 - radius);
-+        for y in 0..self.h {
-+            for x in 0..self.w {
-+                let (qx, qy) = ((x as f32 + 0.5 - cx).abs() - hx, (y as f32 + 0.5 - cy).abs() - hy);
-+                let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
-+                let c = cover(out);
-+                if c > 0.0 {
-+                    let ink = self.glass[(y * self.w + x) as usize][3];
-+                    self.glass[(y * self.w + x) as usize] = [c, land, cover(-out - MAP_FRAME * k), ink];
-+                }
-+            }
-+        }
-+    }
-+
-+    /// Makes the glass of a ring round `(cx, cy)` the map's land (1) or its roads (0).
-+    fn ring(&mut self, (cx, cy): (f32, f32), r: f32, thick: f32, from: f32, span: f32, land: f32) {
-+        let o = r + thick;
-+        for y in ((cy - o) as i32).max(0)..((cy + o) as i32 + 1).min(self.h) {
-+            for x in ((cx - o) as i32).max(0)..((cx + o) as i32 + 1).min(self.w) {
-+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-+                let len = (dx * dx + dy * dy).sqrt();
-+                let rel = (dy.atan2(dx).to_degrees() - from).rem_euclid(360.0);
-+                let per_deg = len * PI / 180.0;
-+                let along = if rel <= span { 1.0 } else { cover((rel - span).min(360.0 - rel) * per_deg) };
-+                let c = cover((len - r).abs() - thick / 2.0) * along;
-+                if c > 0.0 {
-+                    let g = &mut self.glass[(y * self.w + x) as usize];
-+                    g[1] = land * c + g[1] * (1.0 - c);
-+                }
-+            }
-+        }
-+    }
-+
-+    /// The pixels from (x0, y0) to (x1, y1), one margin wider, with their centres.
-+    fn each(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), mut f: impl FnMut(f32, f32) -> Option<(Col, f32)>) {
-+        for y in ((y0.floor() as i32) - 1).max(0)..((y1.ceil() as i32) + 1).min(self.h) {
-+            for x in ((x0.floor() as i32) - 1).max(0)..((x1.ceil() as i32) + 1).min(self.w) {
-+                if let Some((c, a)) = f(x as f32 + 0.5, y as f32 + 0.5) {
-+                    self.put(x, y, c, a);
-+                }
-+            }
-+        }
-+    }
-+
-+    /// A rectangle with round corners, filled by `fill(t)` (t from top to bottom), or only its
-+    /// outline `line` wide.
-+    fn round_rect(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), r: f32, line: Option<f32>, fill: impl Fn(f32) -> (Col, f32)) {
-+        let r = r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
-+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-+        let (hx, hy) = ((x1 - x0) / 2.0 - r, (y1 - y0) / 2.0 - r);
-+        self.each((x0, y0, x1, y1), |fx, fy| {
-+            let qx = (fx - cx).abs() - hx;
-+            let qy = (fy - cy).abs() - hy;
-+            let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-+            let c = match line {
-+                None => cover(out),
-+                Some(l) => cover(out) * cover(-out - l),
-+            };
-+            (c > 0.0).then(|| {
-+                let (col, a) = fill(((fy - y0) / (y1 - y0)).clamp(0.0, 1.0));
-+                (col, a * c)
-+            })
-+        });
-+    }
-+
-+    /// A ring `thick` wide at radius `r` from angle `from` running `span` degrees clockwise (0 =
-+    /// right, 90 = down), coloured by `col(t)` along it.
-+    #[allow(clippy::too_many_arguments)]
-+    fn arc(&mut self, (cx, cy): (f32, f32), r: f32, thick: f32, from: f32, span: f32, a: f32, col: impl Fn(f32) -> Col) {
-+        if span <= 0.0 {
-+            return;
-+        }
-+        let o = r + thick;
-+        self.each((cx - o, cy - o, cx + o, cy + o), |fx, fy| {
-+            let (dx, dy) = (fx - cx, fy - cy);
-+            let len = (dx * dx + dy * dy).sqrt();
-+            let cr = cover((len - r).abs() - thick / 2.0);
-+            if cr <= 0.0 {
-+                return None;
-+            }
-+            let ang = dy.atan2(dx).to_degrees();
-+            let rel = (ang - from).rem_euclid(360.0);
-+            let per_deg = len * PI / 180.0;
-+            let ca = if rel <= span {
-+                cover(-(span - rel) * per_deg).min(cover(-rel * per_deg))
-+            } else {
-+                cover((rel - span) * per_deg).max(cover((360.0 - rel) * per_deg))
-+            };
-+            let t = (rel / span).clamp(0.0, 1.0);
-+            (ca > 0.0).then(|| (col(t), a * cr * ca))
-+        });
-+    }
-+
-+    fn line(&mut self, (x0, y0): (f32, f32), (x1, y1): (f32, f32), w: f32, c: Col, a: f32) {
-+        let (dx, dy) = (x1 - x0, y1 - y0);
-+        let ll = (dx * dx + dy * dy).max(1e-6);
-+        self.each((x0.min(x1) - w, y0.min(y1) - w, x0.max(x1) + w, y0.max(y1) + w), |fx, fy| {
-+            let t = (((fx - x0) * dx + (fy - y0) * dy) / ll).clamp(0.0, 1.0);
-+            let (px, py) = (x0 + dx * t - fx, y0 + dy * t - fy);
-+            let cv = cover((px * px + py * py).sqrt() - w / 2.0);
-+            (cv > 0.0).then_some((c, a * cv))
-+        });
-+    }
-+
-+    fn circle(&mut self, (cx, cy): (f32, f32), r: f32, c: Col, a: f32) {
-+        self.each((cx - r, cy - r, cx + r, cy + r), |fx, fy| {
-+            let cv = cover(((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - r);
-+            (cv > 0.0).then_some((c, a * cv))
-+        });
-+    }
-+
-+    /// A convex polygon (points in order), 4 x 4 samples a pixel.
-+    fn poly(&mut self, pts: &[(f32, f32)], c: Col, a: f32) {
-+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-+        for &(x, y) in pts {
-+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-+        }
-+        let n = pts.len();
-+        let inside = |x: f32, y: f32| {
-+            let mut sign = 0.0f32;
-+            for i in 0..n {
-+                let (ax, ay) = pts[i];
-+                let (bx, by) = pts[(i + 1) % n];
-+                let cr = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
-+                if cr != 0.0 {
-+                    if sign == 0.0 {
-+                        sign = cr.signum();
-+                    } else if cr.signum() != sign {
-+                        return false;
-+                    }
-+                }
-+            }
-+            true
-+        };
-+        self.each((x0, y0, x1, y1), |fx, fy| {
-+            let mut hit = 0;
-+            for sy in 0..4 {
-+                for sx in 0..4 {
-+                    if inside(fx - 0.5 + (sx as f32 + 0.5) / 4.0, fy - 0.5 + (sy as f32 + 0.5) / 4.0) {
-+                        hit += 1;
-+                    }
-+                }
-+            }
-+            (hit > 0).then(|| (c, a * hit as f32 / 16.0))
-+        });
-+    }
-+
-+    fn glass8(&self) -> Vec<[u8; 4]> {
-+        let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-+        self.px.iter().zip(&self.glass).map(|(p, g)| [u(g[0]), u(g[1]), u(g[2]), if p[3] > 0.0 { u(g[3] / p[3]) } else { 0 }]).collect()
-+    }
-+
-+    fn picture(&self) -> Rgba {
-+        Rgba { width: self.w as u32, height: self.h as u32, pixels: self.rgba8(), glass: self.glass8() }
-+    }
-+
-+    fn rgba8(&self) -> Vec<[u8; 4]> {
-+        self.px
-+            .iter()
-+            .map(|p| {
-+                if p[3] <= 0.0 {
-+                    return [0, 0, 0, 0];
-+                }
-+                let u = |v: f32| ((v / p[3]).clamp(0.0, 1.0) * 255.0).round() as u8;
-+                [u(p[0]), u(p[1]), u(p[2]), (p[3].clamp(0.0, 1.0) * 255.0).round() as u8]
-+            })
-+            .collect()
-+    }
-+}
-+
-+/// Text: GDI draws it white on black into `cv` (the gauge's size), whose coverage then lays the
-+/// colour over the layer.
-+struct Pen {
-+    cv: Canvas,
-+}
-+
-+impl Pen {
-+    /// `s` with its middle at height `mid`, at `x` by `align` (0 left edge, 0.5 middle, 1 right
-+    /// edge). How wide it is.
-+    #[allow(clippy::too_many_arguments)]
-+    fn text(&mut self, l: &mut Layer, s: &str, face: Face, x: f32, mid: f32, align: f32, c: Col, a: f32) -> f32 {
-+        if s.is_empty() || a <= 0.0 {
-+            return 0.0;
-+        }
-+        let (tw, th) = self.cv.text_size(s, face);
-+        let left = (x - tw as f32 * align).round() as i32;
-+        let top = (mid - th as f32 / 2.0).round() as i32;
-+        let (w, h) = (self.cv.width as i32, self.cv.height as i32);
-+        let (bx0, by0) = (left.max(0), top.max(0));
-+        let (bx1, by1) = ((left + tw + 2).min(w), (top + th + 2).min(h));
-+        if bx0 >= bx1 || by0 >= by1 {
-+            return tw as f32;
-+        }
-+        self.cv.fill_rect(bx0 as u32, by0 as u32, bx1 as u32, by1 as u32, (0, 0, 0));
-+        self.cv.text_plain(left, top, s, face);
-+        let px = self.cv.bgra();
-+        let at = |x: i32, y: i32| f32::from(px[((y * w + x) * 4 + 1) as usize]) / 255.0;
-+        // Light text on the glass turns dark on the day's, as the game's own does.
-+        let ink = c[0] + c[1] + c[2] > 1.2;
-+        for y in by0..by1 {
-+            for x in bx0..bx1 {
-+                let cv = at(x, y);
-+                if cv > 0.0 {
-+                    let g = l.glass[(y * l.w + x) as usize][3];
-+                    l.put(x, y, c, cv * a);
-+                    l.glass[(y * l.w + x) as usize][3] = f32::from(u8::from(ink)) * cv * a + g * (1.0 - cv * a);
-+                }
-+            }
-+        }
-+        tw as f32
-+    }
-+
-+    fn fitted(&mut self, s: &str, face: Face, room: f32) -> String {
-+        self.cv.fitted(s, face, room as i32)
-+    }
-+}
-+
 +/// The gap between the key panel and the gauge under it (at 1440p). On 2026-12-15 in the morning
 +/// the panel was lifted 510 px, clear of the game's corner card;
 +/// later the same day that was found far too high, so it sits just above the gauge again. While the game's vehicle card is open
@@ -2345,60 +2185,127 @@ index 0000000..bb6baad
 +/// Draws the gauge for `g` at an output `out_h` pixels high, with its key panel above it when it
 +/// has keys (`PANEL_GAP` between them, see-through).
 +pub fn render(g: &Gauge, out_h: u32) -> Option<Rgba> {
-+    let k = (out_h as f32 / 1440.0).clamp(0.5, 3.0);
-+    let gauge = match styles::draw(g, k) {
-+        Some(l) => l,
-+        None => draw_gauge(g, k)?,
-+    };
-+    // As wide as the gauge, though no wider than the standard one.
-+    let wide = (gauge.w as u32).min((PANEL_W * k).round() as u32);
-+    let mut out = gauge;
-+    if !g.keys.is_empty() {
-+        // On the right of a wider gauge.
-+        out = stacked(&key_panel(&g.keys, wide, k)?, out, k, 1.0);
-+    }
-+    if let Some(d) = &g.route {
-+        let windshield = g.style == WINDSHIELD;
-+        // Without a plate it stands over the speed, in the middle.
-+        let (w, side) = if windshield { (out.w as u32, 0.5) } else { (wide, 1.0) };
-+        out = stacked(&route::strip(d, w, k, windshield)?, out, k, side);
-+    }
-+    Some(out.picture())
++    let picture = Painter::default().draw(g, out_h)?;
++    Arc::into_inner(picture)
 +}
 +
-+/// `top` above `below` with the gap between them, see-through; `side` where a narrower one goes
-+/// (0 left, 1 right).
-+fn stacked(top: &Layer, below: Layer, k: f32, side: f32) -> Layer {
-+    let gap = (PANEL_GAP * k).round() as i32;
-+    let mut out = Layer::new(below.w as u32, (top.h + gap + below.h) as u32);
-+    let (row, at) = (top.w as usize, ((top.h + gap) * below.w) as usize);
-+    let left = ((below.w - top.w) as f32 * side).round() as usize;
-+    for (y, (px, glass)) in top.px.chunks_exact(row).zip(top.glass.chunks_exact(row)).enumerate() {
-+        let from = y * below.w as usize + left;
-+        out.px[from..from + row].copy_from_slice(px);
-+        out.glass[from..from + row].copy_from_slice(glass);
-+    }
-+    out.px[at..at + below.px.len()].copy_from_slice(&below.px);
-+    out.glass[at..at + below.px.len()].copy_from_slice(&below.glass);
-+    out
++/// A part of the gauge's picture, and where its upper left corner is.
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Place {
++    part: Part,
++    at: (i32, i32),
++    size: (i32, i32),
 +}
 +
-+/// The key panel for `keys`, `w` wide: drawn once and kept while the keys and size stay (the gauge
-+/// changes ten times a second, the keys only with the vehicle).
-+fn key_panel(keys: &[Hint], w: u32, k: f32) -> Option<Layer> {
-+    type Kept = Option<(Vec<Hint>, u32, u32, Layer)>;
-+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
-+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-+    if let Some((h, kw, kk, layer)) = kept.as_ref()
-+        && h == keys
-+        && *kw == w
-+        && *kk == k.to_bits()
-+    {
-+        return Some(layer.clone());
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Part {
++    Gauge,
++    Keys,
++    Route,
++}
++
++/// A picture given away, kept to be drawn on again once nobody looks at it.
++struct Given {
++    picture: Arc<Rgba>,
++    places: Vec<Place>,
++    /// When it was brought up to date.
++    at: u64,
++}
++
++/// How many pictures are kept: the one that shows, one being read, one to draw on.
++const GIVEN_MOST: usize = 3;
++
++/// Draws the gauge for one reading after another, each time only what is not as it was
++/// ([`layer`]).
++#[derive(Default)]
++pub struct Painter {
++    gauge: Sheet,
++    keys: Sheet,
++    route: Sheet,
++    /// The key panel's keys, width and scale (the gauge changes many times a second, the keys only
++    /// with the vehicle).
++    panel: Option<(Vec<Hint>, u32, u32)>,
++    /// Counts the pictures.
++    now: u64,
++    given: Vec<Given>,
++}
++
++impl Painter {
++    /// [`render`], from the last picture on.
++    pub fn draw(&mut self, g: &Gauge, out_h: u32) -> Option<Arc<Rgba>> {
++        let k = (out_h as f32 / 1440.0).clamp(0.5, 3.0);
++        self.now += 1;
++        let now = self.now;
++        self.gauge.redraw(now, |on| styles::draw(g, k, on).or_else(|| draw_gauge(g, k, on)))?;
++        let (gw, gh) = self.gauge.size();
++        // As wide as the gauge, though no wider than the standard one.
++        let wide = (gw as u32).min((PANEL_W * k).round() as u32);
++        // From the gauge up, each above the last with the gap between them; a narrower one goes to
++        // the right, or with `side` 0.5 in the middle.
++        let gap = (PANEL_GAP * k).round() as i32;
++        let mut places = vec![Place { part: Part::Gauge, at: (0, 0), size: (gw, gh) }];
++        let mut above = |part: Part, size: (i32, i32), side: f32| {
++            let top = places.last().map_or(0, |p| p.at.1);
++            places.push(Place { part, at: (((gw - size.0) as f32 * side).round() as i32, top - gap - size.1), size });
++        };
++        if !g.keys.is_empty() {
++            let same = self.panel.as_ref().is_some_and(|(keys, w, at)| *keys == g.keys && *w == wide && *at == k.to_bits());
++            if !same {
++                self.panel = None;
++                self.keys.redraw(now, |on| draw_keys(&g.keys, wide, k, on))?;
++                self.panel = Some((g.keys.clone(), wide, k.to_bits()));
++            }
++            above(Part::Keys, self.keys.size(), 1.0);
++        }
++        if let Some(d) = &g.route {
++            let windshield = g.style == WINDSHIELD;
++            // Without a plate it stands over the speed, in the middle.
++            let (w, side) = if windshield { (gw as u32, 0.5) } else { (wide, 1.0) };
++            self.route.redraw(now, |on| route::strip(d, w, k, windshield, on))?;
++            above(Part::Route, self.route.size(), side);
++        }
++        let top = places.last().map_or(0, |p| p.at.1);
++        for p in &mut places {
++            p.at.1 -= top;
++        }
++        Some(self.give(places, (gw, gh - top)))
 +    }
-+    let layer = draw_keys(keys, w, k)?;
-+    *kept = Some((keys.to_vec(), w, k.to_bits(), layer.clone()));
-+    Some(layer)
++
++    /// The picture with the parts at `places`: one given before, brought up to date, if nobody
++    /// has it any more.
++    fn give(&mut self, places: Vec<Place>, (w, h): (i32, i32)) -> Arc<Rgba> {
++        let free = self.given.iter_mut().position(|o| Arc::get_mut(&mut o.picture).is_some());
++        let mut old = free.map(|i| self.given.swap_remove(i));
++        let kept = old.as_mut().filter(|o| o.places == places).and_then(|o| Some((Arc::get_mut(&mut o.picture)?, o.at)));
++        let picture = if let Some((picture, at)) = kept {
++            self.copy(&places, picture, Some(at));
++            old.map(|o| o.picture)
++        } else {
++            None
++        };
++        let picture = picture.unwrap_or_else(|| {
++            let n = (w * h) as usize;
++            let mut fresh = Rgba { width: w as u32, height: h as u32, pixels: vec![[0; 4]; n], glass: vec![[0; 4]; n] };
++            self.copy(&places, &mut fresh, None);
++            Arc::new(fresh)
++        });
++        if self.given.len() >= GIVEN_MOST {
++            self.given.remove(0);
++        }
++        self.given.push(Given { picture: picture.clone(), places, at: self.now });
++        picture
++    }
++
++    fn copy(&self, places: &[Place], to: &mut Rgba, since: Option<u64>) {
++        for p in places {
++            let sheet = match p.part {
++                Part::Gauge => &self.gauge,
++                Part::Keys => &self.keys,
++                Part::Route => &self.route,
++            };
++            sheet.copy_to(to, p.at, since);
++        }
++    }
 +}
 +
 +/// A key's name as a keycap shows it.
@@ -2421,13 +2328,12 @@ index 0000000..bb6baad
 +/// The panel of keys, `w` wide: for each function its icon in a round badge (lit in its colour
 +/// while it is on, grey while off) and its keycap(s), in rows from the right like the gauge's
 +/// corner.
-+fn draw_keys(keys: &[Hint], w: u32, k: f32) -> Option<Layer> {
++fn draw_keys(keys: &[Hint], w: u32, k: f32, on: &mut Sheet) -> Option<Layer> {
 +    let wf = w as f32;
 +    let cap_face = Face::ui(12.5 * k, true);
 +    let (badge_r, cap_h, cap_min) = (14.0 * k, 22.0 * k, 24.0 * k);
 +    let (pad_x, pad_y, row_h, gap) = (12.0 * k, 7.0 * k, 36.0 * k, 12.0 * k);
 +    // Measure: each cell's keycaps, then the rows they fall in.
-+    let mut measure = Canvas::new(8, 8)?;
 +    let caps: Vec<Vec<f32>> = keys
 +        .iter()
 +        .map(|h| {
@@ -2435,7 +2341,7 @@ index 0000000..bb6baad
 +                .iter()
 +                .map(|key| match key.as_str() {
 +                    "Left" | "Right" | "Up" | "Down" => cap_min,
-+                    other => (measure.text_size(cap_text(other), cap_face).0 as f32 + 11.0 * k).max(cap_min),
++                    other => (Pen.size(cap_text(other), cap_face).0 as f32 + 11.0 * k).max(cap_min),
 +                })
 +                .collect()
 +        })
@@ -2456,10 +2362,7 @@ index 0000000..bb6baad
 +        }
 +    }
 +    let h = (pad_y * 2.0 + row_h * rows.len() as f32).round() as u32;
-+    let mut l = Layer::new(w, h);
-+    let mut cv = Canvas::new(w, h)?;
-+    cv.clear((0, 0, 0));
-+    let mut pen = Pen { cv };
++    let (mut l, mut pen) = (on.layer(w, h), Pen);
 +    let hf = h as f32;
 +    let plate = (0.0, 0.0, wf, hf);
 +    l.plate(plate, k, 0.0);
@@ -2653,7 +2556,7 @@ index 0000000..bb6baad
 +}
 +
 +/// The gauge alone, `k` times its 1440p size.
-+fn draw_gauge(g: &Gauge, k: f32) -> Option<Layer> {
++fn draw_gauge(g: &Gauge, k: f32, on: &mut Sheet) -> Option<Layer> {
 +    let (family, tag, a, b) = style(g.kind);
 +    let (dw, dh) = match family {
 +        // With the revs (2026-12-14 evening) a strip and its thousands under the dial.
@@ -2665,10 +2568,7 @@ index 0000000..bb6baad
 +        Family::Aircraft => (340.0, 176.0),
 +    };
 +    let (w, h) = ((dw * k).round() as u32, (dh * k).round() as u32);
-+    let mut l = Layer::new(w, h);
-+    let mut cv = Canvas::new(w, h)?;
-+    cv.clear((0, 0, 0));
-+    let mut pen = Pen { cv };
++    let (mut l, mut pen) = (on.layer(w, h), Pen);
 +    let (wf, hf) = (w as f32, h as f32);
 +
 +    // The plate: the minimap's glass and its light frame.
@@ -2887,7 +2787,8 @@ index 0000000..bb6baad
 +    if frac > 0.0 {
 +        let xe = x0 + (x1 - x0) * frac;
 +        let span = x1 - x0;
-+        l.each((x0, y, xe.max(x0 + th), y + th), |fx, fy| {
++        let mark = layer::mark_of(60, &[x0, x1, y, th, xe, a[0], a[1], a[2], b[0], b[1], b[2]]);
++        l.each((x0, y, xe.max(x0 + th), y + th), mark, |fx, fy| {
 +            let (cy, r) = (y + th / 2.0, th / 2.0);
 +            let qx = if fx < x0 + r { x0 + r - fx } else if fx > xe - r { fx - (xe - r) } else { 0.0 };
 +            let d = (qx * qx + (fy - cy).powi(2)).sqrt() - r;
@@ -2905,12 +2806,15 @@ index 0000000..bb6baad
 +    let per_deg = (x1 - x0) / (2.0 * half);
 +    let fade = |x: f32| ((x - x0).min(x1 - x) / (26.0 * k)).clamp(0.0, 1.0);
 +    let base = mid + 8.0 * k;
-+    for xi in x0.floor() as i32..x1.ceil() as i32 {
-+        let f = fade(xi as f32 + 0.5);
-+        for dy in 0..(1.4 * k).round().max(1.0) as i32 {
-+            l.put(xi, base.floor() as i32 + dy, INK, 0.45 * f);
++    let rows = (1.4 * k).round().max(1.0) as i32;
++    let line = (x0.floor() as i32, base.floor() as i32, x1.ceil() as i32, base.floor() as i32 + rows);
++    l.tiles(line, layer::mark_of(61, &[x0, x1, base, k]), |_, _| Some(0), |l, (x0, y0, x1, y1)| {
++        for y in y0..y1 {
++            for x in x0..x1 {
++                l.put(x, y, INK, 0.45 * fade(x as f32 + 0.5));
++            }
 +        }
-+    }
++    });
 +    let first = ((heading - half) / 5.0).floor() as i32;
 +    let last = ((heading + half) / 5.0).ceil() as i32;
 +    let letters = [(0, "N"), (45, "NE"), (90, "E"), (135, "SE"), (180, "S"), (225, "SW"), (270, "W"), (315, "NW")];
@@ -3013,10 +2917,7 @@ index 0000000..bb6baad
 +    let hf = (list_bottom + 8.0 + text_h + foot) * k;
 +    let (w, h) = ((MENU_W * k).round() as u32, hf.round() as u32);
 +    let wf = w as f32;
-+    let mut l = Layer::new(w, h);
-+    let mut cv = Canvas::new(w, h)?;
-+    cv.clear((0, 0, 0));
-+    let mut pen = Pen { cv };
++    let (mut l, mut pen) = (Layer::new(w, h), Pen);
 +    let p = |v: f32| v * k;
 +    l.plate((0.0, 0.0, wf, h as f32), k, 0.0);
 +
@@ -3085,7 +2986,7 @@ index 0000000..bb6baad
 +        if !row.key.is_empty() {
 +            let face = Face::ui(12.5 * k, true);
 +            let cap = cap_text(&row.key);
-+            let cw = (pen.cv.text_size(cap, face).0 as f32 + p(11.0)).max(p(24.0));
++            let cw = (pen.size(cap, face).0 as f32 + p(11.0)).max(p(24.0));
 +            let rect = (end - cw, mid - p(11.0), end, mid + p(11.0));
 +            l.round_rect((rect.0, rect.1 + p(2.0), rect.2, rect.3 + p(2.0)), p(6.0), None, |_| (DARK, 0.5));
 +            l.round_rect(rect, p(6.0), None, |_| (PAPER, 0.92));
@@ -3125,7 +3026,7 @@ index 0000000..bb6baad
 +    let mut line = String::new();
 +    for word in text.split_whitespace() {
 +        let tried = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
-+        if !line.is_empty() && pen.cv.text_size(&tried, face).0 as f32 > room {
++        if !line.is_empty() && pen.size(&tried, face).0 as f32 > room {
 +            lines.push(std::mem::replace(&mut line, word.to_owned()));
 +        } else {
 +            line = tried;
@@ -3145,7 +3046,7 @@ index 0000000..bb6baad
 +    let mut x = p(14.0);
 +    for (key, what) in &m.keys {
 +        let cap = cap_text(key);
-+        let cw = (pen.cv.text_size(cap, cap_face).0 as f32 + p(10.0)).max(p(22.0));
++        let cw = (pen.size(cap, cap_face).0 as f32 + p(10.0)).max(p(22.0));
 +        let rect = (x, mid - p(10.0), x + cw, mid + p(10.0));
 +        l.round_rect((rect.0, rect.1 + p(2.0), rect.2, rect.3 + p(2.0)), p(5.0), None, |_| (DARK, 0.5));
 +        l.round_rect(rect, p(5.0), None, |_| (PAPER, 0.92));
@@ -3174,6 +3075,53 @@ index 0000000..bb6baad
 +            assert_eq!(at(0, 0)[0], 0, "kind {kind}: nothing in its corner");
 +            assert_eq!((at(p.width / 2, 0)[0], at(p.width / 2, 0)[2]), (255, 255), "kind {kind}: the frame along its edge");
 +            assert_eq!((at(p.width / 2, 6)[0], at(p.width / 2, 6)[2]), (255, 0), "kind {kind}: glass inside it");
++        }
++    }
++
++    /// Reading after reading from one painter, each as a whole new drawing gives it, also while the
++    /// pictures before are still looked at.
++    #[test]
++    fn what_is_kept_is_as_drawn_anew() {
++        let strip = |m: i32| route::Directions { color: 0x40_E0D0, left: "12.4 km".into(), turn: Some((90, format!("{} m", m * 10))) };
++        for height in [1080, 2160] {
++            let mut painter = Painter::default();
++            let mut held = std::collections::VecDeque::new();
++            for n in 0..240i32 {
++                // Another vehicle or style every 12 readings; the last ones stand still for two.
++                let (round, m) = (n / 12, (n % 12).min(10));
++                let g = Gauge {
++                    style: round as u32 % 4, kmh: (150 + 3 * m) as u32, rpm: Some((5000 + 330 * m) as u32), heading: (355 + 2 * m) as u16 % 360, height_m: Some(150 + m), climb_dm: 20 - 4 * m,
++                    pitch: Some(6 - m as i16), roll: Some(3 * m as i16 - 14), blink: m % 4 < 2, gear: Some(3 + m / 4),
++                    keys: if round % 3 == 0 { Vec::new() } else { car_keys() }, route: (round % 2 == 1).then(|| strip(m)),
++                    ..driven([2, 11, 16, 5, 13, 12, 15][round as usize % 7])
++                };
++                let (kept, anew) = (painter.draw(&g, height).expect("drawn"), render(&g, height).expect("drawn"));
++                assert_eq!((kept.width, kept.height), (anew.width, anew.height));
++                let near = |a: &[[u8; 4]], b: &[[u8; 4]]| a.as_flattened().iter().zip(b.as_flattened()).all(|(a, b)| a.abs_diff(*b) <= 1);
++                assert!(near(&kept.pixels, &anew.pixels), "reading {n} at {height}: the picture");
++                assert!(near(&kept.glass, &anew.glass), "reading {n} at {height}: its glass");
++                held.push_back(kept);
++                if held.len() > n as usize % 4 {
++                    held.pop_front();
++                }
++            }
++        }
++    }
++
++    /// A little faster: most of the picture stays (2026-12-20: a whole one for every reading was too
++    /// much at 4K on a busy processor).
++    #[test]
++    fn a_little_faster_draws_little() {
++        for (style, most) in [(STANDARD, 0.2), (DASHBOARD, 0.25), (WINDSHIELD, 0.5)] {
++            let mut painter = Painter::default();
++            let reading = |m: u32| Gauge { style, kmh: 150 + m, rpm: Some(4000 + 40 * m), keys: car_keys(), ..driven(2) };
++            painter.draw(&reading(0), 2160).expect("drawn");
++            for m in 1..20 {
++                painter.draw(&reading(m), 2160).expect("drawn");
++                let part = painter.gauge.drawn_last(painter.now);
++                assert!(part > 0.0 && part < most, "style {style}: {part} of it");
++                assert_eq!(painter.keys.drawn_last(painter.now), 0.0, "the keys stay");
++            }
 +        }
 +    }
 +
@@ -3405,17 +3353,653 @@ index 0000000..bb6baad
 +        assert_eq!(none.height, bare.height);
 +    }
 +}
+diff --git a/crates/larp-gpu/src/overlay/evail/gauge/layer.rs b/crates/larp-gpu/src/overlay/evail/gauge/layer.rs
+new file mode 100644
+index 0000000..15f0714
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/evail/gauge/layer.rs
+@@ -0,0 +1,630 @@
++//! The gauge's picture and the shapes drawn on it, kept from one reading to the next
++//! (2026-12-20: at 4K, on a processor the title keeps busy, a whole picture for every reading was
++//! more than the gauge's thread got done).
++//!
++//! The picture is cut in tiles. A gauge is drawn twice: first each shape only leaves its mark on
++//! the tiles it touches, then the tiles whose marks are others than last time are cleared and all
++//! the shapes are drawn again, in those only. A speedometer whose needle moves has most of its
++//! picture as it was. What a shape leaves in a tile depends on nothing but its mark and the shapes
++//! under it, so this is the picture a whole drawing gives.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::rc::Rc;
++
++use super::super::canvas::{Canvas, Face};
++use super::*;
++
++/// A tile's side in pixels.
++const TILE: i32 = 16;
++/// How far a tile's pixels lie from its middle at most, with some to spare.
++const REACH: f32 = 10.8;
++
++/// One mark out of two, another one whenever either is.
++fn stir(a: u64, b: u64) -> u64 {
++    let x = (a ^ b).wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_mul(0xD6E8_FEB8_6659_FD93);
++    x ^ (x >> 32)
++}
++
++/// The mark of a kind of shape with these sizes and colours.
++pub(super) fn mark_of(kind: u64, numbers: &[f32]) -> u64 {
++    numbers.iter().fold(stir(0, kind), |m, v| stir(m, u64::from(v.to_bits())))
++}
++
++fn mark_of_text(text: &str) -> u64 {
++    text.bytes().fold(stir(0, text.len() as u64), |m, b| stir(m, u64::from(b)))
++}
++
++pub(super) fn cover(d: f32) -> f32 {
++    (0.5 - d).clamp(0.0, 1.0)
++}
++
++/// A picture with premultiplied alpha that shapes are laid over, or a piece of one.
++pub(super) struct Layer {
++    /// Where it begins in its picture (0, 0 but for a piece).
++    from: (i32, i32),
++    pub(super) w: i32,
++    pub(super) h: i32,
++    /// [`Rgba::glass`], 0 to 1.
++    pub(super) glass: Vec<[f32; 4]>,
++    pub(super) px: Vec<[f32; 4]>,
++    /// The shapes only leave their marks now.
++    marking: bool,
++    /// The tiles in a row, each tile's marks, and whether it is drawn.
++    across: i32,
++    marks: Vec<u64>,
++    stale: Vec<bool>,
++}
++
++impl Layer {
++    /// An empty one that is drawn on everywhere.
++    pub(super) fn new(w: u32, h: u32) -> Layer {
++        Layer::piece((0, 0), (w as i32, h as i32))
++    }
++
++    /// The piece from `from` on, `w` x `h`: shapes keep the whole picture's places on it.
++    pub(super) fn piece(from: (i32, i32), (w, h): (i32, i32)) -> Layer {
++        let (across, down) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
++        let (pixels, tiles) = ((w * h) as usize, (across * down) as usize);
++        Layer { from, w, h, px: vec![[0.0; 4]; pixels], glass: vec![[0.0; 4]; pixels], marking: false, across, marks: vec![0; tiles], stale: vec![true; tiles] }
++    }
++
++    fn index(&self, x: i32, y: i32) -> usize {
++        ((y - self.from.1) * self.w + x - self.from.0) as usize
++    }
++
++    /// How much of the pixel is covered.
++    pub(super) fn alpha(&self, x: i32, y: i32) -> f32 {
++        self.px[self.index(x, y)][3]
++    }
++
++    /// The tile's pixels, to before the last two.
++    fn tile(&self, at: usize) -> (i32, i32, i32, i32) {
++        let (x, y) = (at as i32 % self.across * TILE, at as i32 / self.across * TILE);
++        (x, y, (x + TILE).min(self.w), (y + TILE).min(self.h))
++    }
++
++    /// Has `paint` do the pixels from (x0, y0) to before (x1, y1) tile by tile, where they are to
++    /// be drawn, or marks those tiles with `mark`. `seen` says, for a tile's middle, what it sees of
++    /// the shape: nothing, or a number that is another one where it looks different there.
++    pub(super) fn tiles(
++        &mut self,
++        (x0, y0, x1, y1): (i32, i32, i32, i32),
++        mark: u64,
++        seen: impl Fn(f32, f32) -> Option<u64>,
++        mut paint: impl FnMut(&mut Layer, (i32, i32, i32, i32)),
++    ) {
++        let (fx, fy) = self.from;
++        let (x0, y0, x1, y1) = (x0.max(fx), y0.max(fy), x1.min(fx + self.w), y1.min(fy + self.h));
++        if x0 >= x1 || y0 >= y1 {
++            return;
++        }
++        for ty in (y0 - fy) / TILE..=(y1 - 1 - fy) / TILE {
++            for tx in (x0 - fx) / TILE..=(x1 - 1 - fx) / TILE {
++                let at = (ty * self.across + tx) as usize;
++                if !self.marking && !self.stale[at] {
++                    continue;
++                }
++                let (left, top) = (fx + tx * TILE, fy + ty * TILE);
++                let middle = TILE as f32 / 2.0;
++                let Some(there) = seen(left as f32 + middle, top as f32 + middle) else { continue };
++                if self.marking {
++                    self.marks[at] = stir(stir(self.marks[at], mark), there);
++                } else {
++                    paint(self, (left.max(x0), top.max(y0), (left + TILE).min(x1), (top + TILE).min(y1)));
++                }
++            }
++        }
++    }
++
++    /// The pixels from (x0, y0) to (x1, y1), one margin wider, with their centres, as [`Self::tiles`].
++    pub(super) fn each_seen(
++        &mut self,
++        (x0, y0, x1, y1): (f32, f32, f32, f32),
++        mark: u64,
++        seen: impl Fn(f32, f32) -> Option<u64>,
++        mut f: impl FnMut(f32, f32) -> Option<(Col, f32)>,
++    ) {
++        let area = ((x0.floor() as i32) - 1, (y0.floor() as i32) - 1, (x1.ceil() as i32) + 1, (y1.ceil() as i32) + 1);
++        self.tiles(area, mark, seen, |l, (x0, y0, x1, y1)| {
++            for y in y0..y1 {
++                for x in x0..x1 {
++                    if let Some((c, a)) = f(x as f32 + 0.5, y as f32 + 0.5) {
++                        l.put(x, y, c, a);
++                    }
++                }
++            }
++        });
++    }
++
++    /// [`Self::each_seen`] where every tile there may see the shape.
++    pub(super) fn each(&mut self, area: (f32, f32, f32, f32), mark: u64, f: impl FnMut(f32, f32) -> Option<(Col, f32)>) {
++        self.each_seen(area, mark, |_, _| Some(0), f);
++    }
++
++    /// Lays `c` over a pixel of the picture.
++    pub(super) fn put(&mut self, x: i32, y: i32, c: Col, a: f32) {
++        self.lay(x, y, c, a, f32::from(u8::from(c == INK || c == INK_SOFT)));
++    }
++
++    /// As [`Self::put`], saying how much of the colour is ink.
++    fn lay(&mut self, x: i32, y: i32, c: Col, a: f32, ink: f32) {
++        if a <= 0.0 {
++            return;
++        }
++        let a = a.min(1.0);
++        let at = self.index(x, y);
++        let p = &mut self.px[at];
++        for i in 0..3 {
++            p[i] = c[i] * a + p[i] * (1.0 - a);
++        }
++        p[3] = a + p[3] * (1.0 - a);
++        let g = &mut self.glass[at];
++        g[3] = ink * a + g[3] * (1.0 - a);
++    }
++
++    /// Changes the glass of the pixels from (x0, y0) to before (x1, y1): `f` by their centres.
++    pub(super) fn each_glass(&mut self, area: (i32, i32, i32, i32), mark: u64, seen: impl Fn(f32, f32) -> Option<u64>, f: impl Fn(f32, f32, &mut [f32; 4])) {
++        self.tiles(area, mark, seen, |l, (x0, y0, x1, y1)| {
++            for y in y0..y1 {
++                for x in x0..x1 {
++                    let at = l.index(x, y);
++                    f(x as f32 + 0.5, y as f32 + 0.5, &mut l.glass[at]);
++                }
++            }
++        });
++    }
++
++    /// The map's glass over `r`: its roads' colour, or its land's (`land`), in its light frame.
++    pub(super) fn plate(&mut self, r: (f32, f32, f32, f32), k: f32, land: f32) {
++        let (x0, y0, x1, y1) = r;
++        let radius = (MAP_CORNER * k).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0);
++        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
++        let (hx, hy) = ((x1 - x0) / 2.0 - radius, (y1 - y0) / 2.0 - radius);
++        let mark = mark_of(1, &[x0, y0, x1, y1, k, land]);
++        self.each_glass((0, 0, self.w, self.h), mark, |_, _| Some(0), |fx, fy, g| {
++            let (qx, qy) = ((fx - cx).abs() - hx, (fy - cy).abs() - hy);
++            let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
++            let c = cover(out);
++            if c > 0.0 {
++                *g = [c, land, cover(-out - MAP_FRAME * k), g[3]];
++            }
++        });
++    }
++
++    /// Makes the glass of a ring round `(cx, cy)` the map's land (1) or its roads (0).
++    pub(super) fn ring(&mut self, (cx, cy): (f32, f32), r: f32, thick: f32, from: f32, span: f32, land: f32) {
++        let o = r + thick;
++        let area = ((cx - o) as i32, (cy - o) as i32, (cx + o) as i32 + 1, (cy + o) as i32 + 1);
++        let seen = |x: f32, y: f32| (((x - cx).hypot(y - cy) - r).abs() <= thick / 2.0 + 1.0 + REACH).then_some(0);
++        self.each_glass(area, mark_of(2, &[cx, cy, r, thick, from, span, land]), seen, |fx, fy, g| {
++            let (dx, dy) = (fx - cx, fy - cy);
++            let len = (dx * dx + dy * dy).sqrt();
++            let across = cover((len - r).abs() - thick / 2.0);
++            if across <= 0.0 {
++                return;
++            }
++            let rel = (dy.atan2(dx).to_degrees() - from).rem_euclid(360.0);
++            let per_deg = len * PI / 180.0;
++            let along = if rel <= span { 1.0 } else { cover((rel - span).min(360.0 - rel) * per_deg) };
++            let c = across * along;
++            if c > 0.0 {
++                g[1] = land * c + g[1] * (1.0 - c);
++            }
++        });
++    }
++
++    /// A rectangle with round corners, filled by `fill(t)` (t from top to bottom, an even change),
++    /// or only its outline `line` wide.
++    pub(super) fn round_rect(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), r: f32, line: Option<f32>, fill: impl Fn(f32) -> (Col, f32)) {
++        let r = r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
++        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
++        let (hx, hy) = ((x1 - x0) / 2.0 - r, (y1 - y0) / 2.0 - r);
++        let mark = [0.0, 0.5, 1.0].into_iter().fold(mark_of(3, &[x0, y0, x1, y1, r, line.unwrap_or(-1.0)]), |m, t| {
++            let (c, a) = fill(t);
++            stir(m, mark_of(0, &[c[0], c[1], c[2], a]))
++        });
++        self.each((x0, y0, x1, y1), mark, |fx, fy| {
++            let qx = (fx - cx).abs() - hx;
++            let qy = (fy - cy).abs() - hy;
++            let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
++            let c = match line {
++                None => cover(out),
++                Some(l) => cover(out) * cover(-out - l),
++            };
++            (c > 0.0).then(|| {
++                let (col, a) = fill(((fy - y0) / (y1 - y0)).clamp(0.0, 1.0));
++                (col, a * c)
++            })
++        });
++    }
++
++    /// A ring `thick` wide at radius `r` from angle `from` running `span` degrees clockwise (0 =
++    /// right, 90 = down), coloured by `col(t)` along it. Where it only goes on, a longer or shorter
++    /// one is the same one: a tile there sees its own colours and not where the arc ends.
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn arc(&mut self, (cx, cy): (f32, f32), r: f32, thick: f32, from: f32, span: f32, a: f32, col: impl Fn(f32) -> Col) {
++        if span <= 0.0 {
++            return;
++        }
++        let o = r + thick;
++        let colour = |m: u64, t: f32| col(t.clamp(0.0, 1.0)).iter().fold(m, |m, v| stir(m, (v * 2048.0).round() as u64));
++        let seen = |x: f32, y: f32| {
++            let (dx, dy) = (x - cx, y - cy);
++            let len = (dx * dx + dy * dy).sqrt();
++            if (len - r).abs() > thick / 2.0 + 1.0 + REACH {
++                return None;
++            }
++            // How far round the tile goes, with the soft ends.
++            let wide = if len > REACH + 1.5 { ((REACH + 1.0) / len).asin().to_degrees() } else { 360.0 };
++            let rel = (dy.atan2(dx).to_degrees() - from).rem_euclid(360.0);
++            let (first, last) = (rel - wide, rel + wide);
++            if first > span && last < 360.0 {
++                return None;
++            }
++            let colours = colour(colour(0, first / span), last / span);
++            let whole = first > 0.0 && last < span;
++            Some(if whole { colours } else { stir(mark_of(1, &[from, span]), colour(colour(colours, 0.0), 1.0)) })
++        };
++        self.each_seen((cx - o, cy - o, cx + o, cy + o), mark_of(4, &[cx, cy, r, thick, a]), seen, |fx, fy| {
++            let (dx, dy) = (fx - cx, fy - cy);
++            let len = (dx * dx + dy * dy).sqrt();
++            let cr = cover((len - r).abs() - thick / 2.0);
++            if cr <= 0.0 {
++                return None;
++            }
++            let ang = dy.atan2(dx).to_degrees();
++            let rel = (ang - from).rem_euclid(360.0);
++            let per_deg = len * PI / 180.0;
++            let ca = if rel <= span {
++                cover(-(span - rel) * per_deg).min(cover(-rel * per_deg))
++            } else {
++                cover((rel - span) * per_deg).max(cover((360.0 - rel) * per_deg))
++            };
++            let t = (rel / span).clamp(0.0, 1.0);
++            (ca > 0.0).then(|| (col(t), a * cr * ca))
++        });
++    }
++
++    pub(super) fn line(&mut self, (x0, y0): (f32, f32), (x1, y1): (f32, f32), w: f32, c: Col, a: f32) {
++        let (dx, dy) = (x1 - x0, y1 - y0);
++        let ll = (dx * dx + dy * dy).max(1e-6);
++        let off = |fx: f32, fy: f32| {
++            let t = (((fx - x0) * dx + (fy - y0) * dy) / ll).clamp(0.0, 1.0);
++            let (px, py) = (x0 + dx * t - fx, y0 + dy * t - fy);
++            (px * px + py * py).sqrt() - w / 2.0
++        };
++        let mark = mark_of(5, &[x0, y0, x1, y1, w, c[0], c[1], c[2], a]);
++        let seen = |x: f32, y: f32| (off(x, y) <= 1.0 + REACH).then_some(0);
++        self.each_seen((x0.min(x1) - w, y0.min(y1) - w, x0.max(x1) + w, y0.max(y1) + w), mark, seen, |fx, fy| {
++            let cv = cover(off(fx, fy));
++            (cv > 0.0).then_some((c, a * cv))
++        });
++    }
++
++    pub(super) fn circle(&mut self, (cx, cy): (f32, f32), r: f32, c: Col, a: f32) {
++        self.each((cx - r, cy - r, cx + r, cy + r), mark_of(6, &[cx, cy, r, c[0], c[1], c[2], a]), |fx, fy| {
++            let cv = cover(((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - r);
++            (cv > 0.0).then_some((c, a * cv))
++        });
++    }
++
++    /// A convex polygon (points in order), 4 x 4 samples a pixel.
++    pub(super) fn poly(&mut self, pts: &[(f32, f32)], c: Col, a: f32) {
++        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
++        for &(x, y) in pts {
++            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
++        }
++        let n = pts.len();
++        let inside = |x: f32, y: f32| {
++            let mut sign = 0.0f32;
++            for i in 0..n {
++                let (ax, ay) = pts[i];
++                let (bx, by) = pts[(i + 1) % n];
++                let cr = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
++                if cr != 0.0 {
++                    if sign == 0.0 {
++                        sign = cr.signum();
++                    } else if cr.signum() != sign {
++                        return false;
++                    }
++                }
++            }
++            true
++        };
++        // How far outside the polygon a point is at least (negative: how far inside).
++        let twice: f32 = (0..n).map(|i| pts[i].0 * pts[(i + 1) % n].1 - pts[(i + 1) % n].0 * pts[i].1).sum();
++        let way = if twice < 0.0 { 1.0 } else { -1.0 };
++        let outside = |x: f32, y: f32| {
++            let mut most = f32::MIN;
++            for i in 0..n {
++                let (ax, ay) = pts[i];
++                let (dx, dy) = (pts[(i + 1) % n].0 - ax, pts[(i + 1) % n].1 - ay);
++                let long = (dx * dx + dy * dy).sqrt();
++                if long > 0.01 {
++                    most = most.max(way * (dx * (y - ay) - dy * (x - ax)) / long);
++                }
++            }
++            if twice.abs() < 0.5 { 0.0 } else { most }
++        };
++        let mark = pts.iter().fold(mark_of(7, &[c[0], c[1], c[2], a]), |m, p| stir(m, mark_of(0, &[p.0, p.1])));
++        let seen = |x: f32, y: f32| (outside(x, y) <= 1.0 + REACH).then_some(0);
++        self.each_seen((x0, y0, x1, y1), mark, seen, |fx, fy| {
++            // The samples lie within 0.54 of the middle.
++            let out = outside(fx, fy);
++            if out > 0.7 {
++                return None;
++            }
++            if out < -0.7 {
++                return Some((c, a));
++            }
++            let mut hit = 0;
++            for sy in 0..4 {
++                for sx in 0..4 {
++                    if inside(fx - 0.5 + (sx as f32 + 0.5) / 4.0, fy - 0.5 + (sy as f32 + 0.5) / 4.0) {
++                        hit += 1;
++                    }
++                }
++            }
++            (hit > 0).then(|| (c, a * hit as f32 / 16.0))
++        });
++    }
++
++    /// Has the light things in `r` stay light on the day's glass too (they lie on a dark box).
++    pub(super) fn keep_light(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32)) {
++        self.each_glass((x0 as i32, y0 as i32, x1.ceil() as i32, y1.ceil() as i32), mark_of(8, &[x0, y0, x1, y1]), |_, _| Some(0), |_, _, g| g[3] = 0.0);
++    }
++
++    /// No glass at all.
++    pub(super) fn bare(&mut self) {
++        self.each_glass((0, 0, self.w, self.h), mark_of(9, &[]), |_, _| Some(0), |_, _, g| *g = [0.0; 4]);
++    }
++
++    /// The pixels as [`Rgba`] has them, for those from (x0, y0) to before (x1, y1).
++    fn to_bytes(&self, (x0, y0, x1, y1): (i32, i32, i32, i32), pixels: &mut [[u8; 4]], glass: &mut [[u8; 4]]) {
++        let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
++        for y in y0..y1 {
++            let (from, to) = ((y * self.w + x0) as usize, (y * self.w + x1) as usize);
++            for at in from..to {
++                let (p, g) = (&self.px[at], &self.glass[at]);
++                let drawn = p[3] > 0.0;
++                pixels[at] = if drawn { [u(p[0] / p[3]), u(p[1] / p[3]), u(p[2] / p[3]), u(p[3])] } else { [0; 4] };
++                glass[at] = [u(g[0]), u(g[1]), u(g[2]), if drawn { u(g[3] / p[3]) } else { 0 }];
++            }
++        }
++    }
++
++    pub(super) fn picture(&self) -> Rgba {
++        let mut out = Rgba { width: self.w as u32, height: self.h as u32, pixels: vec![[0; 4]; self.px.len()], glass: vec![[0; 4]; self.px.len()] };
++        self.to_bytes((0, 0, self.w, self.h), &mut out.pixels, &mut out.glass);
++        out
++    }
++}
++
++/// A part of the gauge's picture (the gauge, its key panel, the route), as it was last drawn.
++#[derive(Default)]
++pub(super) struct Sheet {
++    layer: Option<Layer>,
++    marking: bool,
++    /// What each tile shows, and when it last changed.
++    marks: Vec<u64>,
++    changed: Vec<u64>,
++    /// [`Rgba::pixels`] and [`Rgba::glass`].
++    pixels: Vec<[u8; 4]>,
++    glass: Vec<[u8; 4]>,
++}
++
++impl Sheet {
++    /// The layer to draw on, as it was if it was as large; the drawing gives it back.
++    pub(super) fn layer(&mut self, w: u32, h: u32) -> Layer {
++        let mut l = match self.layer.take() {
++            Some(l) if (l.w, l.h) == (w as i32, h as i32) => l,
++            _ => {
++                let l = Layer::new(w, h);
++                // Nothing is on it, as the empty marks say.
++                self.marks = vec![0; l.marks.len()];
++                self.changed = vec![0; l.marks.len()];
++                self.pixels = vec![[0; 4]; l.px.len()];
++                self.glass = vec![[0; 4]; l.px.len()];
++                l
++            }
++        };
++        l.marking = self.marking;
++        if self.marking {
++            l.marks.fill(0);
++        }
++        l
++    }
++
++    /// Brings it to what `draw` draws, at `now` (a number that only grows).
++    pub(super) fn redraw(&mut self, now: u64, draw: impl Fn(&mut Sheet) -> Option<Layer>) -> Option<()> {
++        self.marking = true;
++        let mut l = draw(self)?;
++        let mut any = false;
++        for at in 0..l.marks.len() {
++            l.stale[at] = l.marks[at] != self.marks[at];
++            if l.stale[at] {
++                any = true;
++                let (x0, y0, x1, y1) = l.tile(at);
++                for y in y0..y1 {
++                    let row = (y * l.w + x0) as usize..(y * l.w + x1) as usize;
++                    l.px[row.clone()].fill([0.0; 4]);
++                    l.glass[row].fill([0.0; 4]);
++                }
++            }
++        }
++        self.layer = Some(l);
++        if !any {
++            return Some(());
++        }
++        self.marking = false;
++        let l = draw(self)?;
++        for at in (0..l.marks.len()).filter(|&at| l.stale[at]) {
++            l.to_bytes(l.tile(at), &mut self.pixels, &mut self.glass);
++            self.marks[at] = l.marks[at];
++            self.changed[at] = now;
++        }
++        self.layer = Some(l);
++        Some(())
++    }
++
++    pub(super) fn size(&self) -> (i32, i32) {
++        self.layer.as_ref().map_or((0, 0), |l| (l.w, l.h))
++    }
++
++    /// Copies what changed after `since` (all of it if `None`) into `out`, with its upper left
++    /// corner at `at`.
++    pub(super) fn copy_to(&self, out: &mut Rgba, at: (i32, i32), since: Option<u64>) {
++        let Some(l) = &self.layer else { return };
++        for i in (0..self.changed.len()).filter(|&i| since.is_none_or(|t| self.changed[i] > t)) {
++            let (x0, y0, x1, y1) = l.tile(i);
++            for y in y0..y1 {
++                let from = (y * l.w + x0) as usize..(y * l.w + x1) as usize;
++                let to = ((y + at.1) * out.width as i32 + x0 + at.0) as usize;
++                let to = to..to + from.len();
++                out.pixels[to.clone()].copy_from_slice(&self.pixels[from.clone()]);
++                out.glass[to].copy_from_slice(&self.glass[from]);
++            }
++        }
++    }
++
++    /// How much of it was drawn at `now`.
++    #[cfg(test)]
++    pub(super) fn drawn_last(&self, now: u64) -> f32 {
++        self.changed.iter().filter(|&&at| at == now).count() as f32 / self.changed.len() as f32
++    }
++
++    #[cfg(test)]
++    pub(super) fn drawn(draw: impl Fn(&mut Sheet) -> Option<Layer>) -> Option<Layer> {
++        draw(&mut Sheet::default())
++    }
++}
++
++/// A text drawn once: how much of each pixel it covers.
++struct Written {
++    /// Its own number, and how wide and how high it is.
++    mark: u64,
++    size: (i32, i32),
++    /// Two pixels wider and higher than that, the top row first.
++    covers: Vec<u8>,
++}
++
++/// The texts this thread has drawn (Windows' text drawing takes its time, and the same few come
++/// again and again).
++#[derive(Default)]
++struct Texts {
++    written: HashMap<Face, HashMap<String, Rc<Written>>>,
++    sizes: HashMap<Face, HashMap<String, (i32, i32)>>,
++    fitted: HashMap<(Face, i32), HashMap<String, String>>,
++    /// How much all of them take, about.
++    bytes: usize,
++    canvas: Option<Canvas>,
++}
++
++/// When so much is kept, all of it goes.
++const TEXTS_MOST: usize = 8 << 20;
++
++impl Texts {
++    fn room_for(&mut self, bytes: usize) {
++        self.bytes += bytes + 100;
++        if self.bytes > TEXTS_MOST {
++            self.written.clear();
++            self.sizes.clear();
++            self.fitted.clear();
++            self.bytes = bytes + 100;
++        }
++    }
++
++    /// A canvas of at least that size.
++    fn canvas(&mut self, w: u32, h: u32) -> Option<&mut Canvas> {
++        if self.canvas.as_ref().is_none_or(|c| c.width < w || c.height < h) {
++            let (kw, kh) = self.canvas.as_ref().map_or((64, 32), |c| (c.width, c.height));
++            self.canvas = Canvas::new(w.max(kw), h.max(kh));
++        }
++        self.canvas.as_mut()
++    }
++
++    fn size(&mut self, text: &str, face: Face) -> (i32, i32) {
++        if let Some(&size) = self.sizes.get(&face).and_then(|t| t.get(text)) {
++            return size;
++        }
++        let size = self.canvas(1, 1).map_or((0, 0), |c| c.text_size(text, face));
++        self.room_for(text.len());
++        self.sizes.entry(face).or_default().insert(text.to_owned(), size);
++        size
++    }
++
++    fn write(&mut self, text: &str, face: Face) -> Option<Rc<Written>> {
++        if let Some(t) = self.written.get(&face).and_then(|t| t.get(text)) {
++            return Some(t.clone());
++        }
++        let size = self.size(text, face);
++        let (w, h) = ((size.0 + 2).max(1) as u32, (size.1 + 2).max(1) as u32);
++        let c = self.canvas(w, h)?;
++        c.fill_rect(0, 0, w, h, (0, 0, 0));
++        c.text_plain(0, 0, text, face);
++        let row = c.width as usize * 4;
++        let covers = c.bgra().chunks_exact(row).take(h as usize).flat_map(|r| r.chunks_exact(4).take(w as usize).map(|p| p[1])).collect();
++        let mark = stir(mark_of_text(text), u64::from(face.px) << 1 | u64::from(face.bold));
++        let t = Rc::new(Written { mark, size, covers });
++        self.room_for((w * h) as usize);
++        self.written.entry(face).or_default().insert(text.to_owned(), t.clone());
++        Some(t)
++    }
++
++    fn fit(&mut self, text: &str, face: Face, room: i32) -> String {
++        if let Some(t) = self.fitted.get(&(face, room)).and_then(|t| t.get(text)) {
++            return t.clone();
++        }
++        let fitted = self.canvas(1, 1).map_or_else(String::new, |c| c.fitted(text, face, room));
++        self.room_for(2 * text.len());
++        self.fitted.entry((face, room)).or_default().insert(text.to_owned(), fitted.clone());
++        fitted
++    }
++}
++
++thread_local! {
++    static TEXTS: RefCell<Texts> = RefCell::default();
++}
++
++/// Text: GDI draws it white on black, whose coverage then lays the colour over the layer.
++pub(super) struct Pen;
++
++impl Pen {
++    /// How wide and how high `s` is, in pixels.
++    pub(super) fn size(&self, s: &str, face: Face) -> (i32, i32) {
++        TEXTS.with_borrow_mut(|t| t.size(s, face))
++    }
++
++    /// `s` with its middle at height `mid`, at `x` by `align` (0 left edge, 0.5 middle, 1 right
++    /// edge). How wide it is.
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn text(&mut self, l: &mut Layer, s: &str, face: Face, x: f32, mid: f32, align: f32, c: Col, a: f32) -> f32 {
++        if s.is_empty() || a <= 0.0 {
++            return 0.0;
++        }
++        let Some(t) = TEXTS.with_borrow_mut(|t| t.write(s, face)) else { return 0.0 };
++        let (tw, th) = t.size;
++        let left = (x - tw as f32 * align).round() as i32;
++        let top = (mid - th as f32 / 2.0).round() as i32;
++        // Light text on the glass turns dark on the day's, as the game's own does.
++        let ink = f32::from(u8::from(c[0] + c[1] + c[2] > 1.2));
++        let mark = stir(t.mark, mark_of(10, &[left as f32, top as f32, c[0], c[1], c[2], a]));
++        l.tiles((left, top, left + tw + 2, top + th + 2), mark, |_, _| Some(0), |l, (x0, y0, x1, y1)| {
++            for y in y0..y1 {
++                let row = ((y - top) * (tw + 2)) as usize;
++                for (x, &cv) in (x0..x1).zip(&t.covers[row + (x0 - left) as usize..row + (x1 - left) as usize]) {
++                    if cv > 0 {
++                        l.lay(x, y, c, f32::from(cv) / 255.0 * a, ink);
++                    }
++                }
++            }
++        });
++        tw as f32
++    }
++
++    /// As much of `s` as fits in `room`.
++    pub(super) fn fitted(&mut self, s: &str, face: Face, room: f32) -> String {
++        TEXTS.with_borrow_mut(|t| t.fit(s, face, room as i32))
++    }
++}
 diff --git a/crates/larp-gpu/src/overlay/evail/gauge/route.rs b/crates/larp-gpu/src/overlay/evail/gauge/route.rs
 new file mode 100644
-index 0000000..40cbf5f
+index 0000000..6e9a37c
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/evail/gauge/route.rs
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,158 @@
 +//! The GPS route's strip above the gauge (2026-12-18, the Route in HUD row): an arrow the way of
 +//! the next turn in the route's own colour on the map, how far it is, and how far is left to the
 +//! goal. On the gauge's glass; in the Windshield style without a plate.
 +
-+use super::styles::{bare, glow_text, GLOW};
++use super::styles::{glow_text, GLOW};
 +use super::*;
 +
 +/// What the strip says (the trainer's reading off the shared page, rounded as shown).
@@ -3449,12 +4033,9 @@ index 0000000..40cbf5f
 +}
 +
 +/// The strip, `w` wide.
-+pub(super) fn strip(d: &Directions, w: u32, k: f32, windshield: bool) -> Option<Layer> {
++pub(super) fn strip(d: &Directions, w: u32, k: f32, windshield: bool, on: &mut Sheet) -> Option<Layer> {
 +    let h = (TALL * k).round() as u32;
-+    let mut l = Layer::new(w, h);
-+    let mut cv = Canvas::new(w, h)?;
-+    cv.clear((0, 0, 0));
-+    let mut pen = Pen { cv };
++    let (mut l, mut pen) = (on.layer(w, h), Pen);
 +    let (wf, hf) = (w as f32, h as f32);
 +    let mid = hf / 2.0;
 +    if !windshield {
@@ -3469,14 +4050,15 @@ index 0000000..40cbf5f
 +    };
 +    if windshield {
 +        // In the middle, over the speed.
-+        let tw = pen.cv.text_size(first, big).0 as f32;
++        let tw = pen.size(first, big).0 as f32;
 +        let x = (wf - tw) / 2.0 - 20.0 * k;
 +        mark(&mut l, k, icon_at(x - 17.0 * k), 30.0 * k, d.turn.as_ref().map(|t| t.0), c);
 +        glow_text(&mut l, &mut pen, k, first, big, x + 22.0 * k, mid, 0.0, GLOW);
 +        if let Some(left) = second {
 +            glow_text(&mut l, &mut pen, k, left, small, x + tw + 38.0 * k, mid + 2.0 * k, 0.0, GLOW);
 +        }
-+        return bare(l);
++        l.bare();
++        return Some(l);
 +    }
 +    mark(&mut l, k, icon_at(12.0 * k), 30.0 * k, d.turn.as_ref().map(|t| t.0), c);
 +    pen.text(&mut l, first, big, 56.0 * k, mid, 0.0, INK, 1.0);
@@ -3553,7 +4135,7 @@ index 0000000..40cbf5f
 +            for deg in [45, 90, 135, 180] {
 +                let lit = |turn: i32| {
 +                    let d = Directions { color: 0xFF_00FF, left: String::new(), turn: Some((turn, String::new())) };
-+                    let l = strip(&d, 300, 1.0, windshield).expect("drawn");
++                    let l = Sheet::drawn(|s| strip(&d, 300, 1.0, windshield, s)).expect("drawn");
 +                    // The middle of the colour drawn.
 +                    let (mut sum, mut n) = (0.0, 0.0);
 +                    for (i, p) in l.px.iter().enumerate() {
@@ -3573,10 +4155,10 @@ index 0000000..40cbf5f
 +}
 diff --git a/crates/larp-gpu/src/overlay/evail/gauge/styles.rs b/crates/larp-gpu/src/overlay/evail/gauge/styles.rs
 new file mode 100644
-index 0000000..ae02e05
+index 0000000..967daf5
 --- /dev/null
 +++ b/crates/larp-gpu/src/overlay/evail/gauge/styles.rs
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,528 @@
 +//! The gauge's other styles (2026-12-18, the Style row): Minimal, a small plate with the numbers
 +//! and the lamps that are on; Dashboard, a car's two dials side by side, a motorcycle's rev
 +//! counter and an aircraft's instruments; Windshield, numbers on the screen without a plate, with
@@ -3597,29 +4179,26 @@ index 0000000..ae02e05
 +
 +/// The gauge for `g` in its style; `None` where the style has none of its own for the vehicle
 +/// (the standard gauge is drawn).
-+pub(super) fn draw(g: &Gauge, k: f32) -> Option<Layer> {
++pub(super) fn draw(g: &Gauge, k: f32, on: &mut Sheet) -> Option<Layer> {
 +    let (family, tag, a, b) = style(g.kind);
 +    match (g.style, family) {
-+        (MINIMAL, _) => minimal(g, k, family, b),
-+        (DASHBOARD, Family::Car) if revs_known(g) => dashboard(g, k, tag, a, b),
-+        (DASHBOARD, Family::Motorcycle) if revs_known(g) => rev_counter(g, k, tag, a, b),
-+        (DASHBOARD, Family::Aircraft) => instruments(g, k, tag, a, b),
-+        (WINDSHIELD, Family::Aircraft) => pilot_view(g, k),
-+        (WINDSHIELD, _) => windshield(g, k, family),
++        (MINIMAL, _) => minimal(g, k, family, b, on),
++        (DASHBOARD, Family::Car) if revs_known(g) => dashboard(g, k, tag, a, b, on),
++        (DASHBOARD, Family::Motorcycle) if revs_known(g) => rev_counter(g, k, tag, a, b, on),
++        (DASHBOARD, Family::Aircraft) => instruments(g, k, tag, a, b, on),
++        (WINDSHIELD, Family::Aircraft) => pilot_view(g, k, on),
++        (WINDSHIELD, _) => windshield(g, k, family, on),
 +        _ => None,
 +    }
 +}
 +
-+fn blank(w: f32, h: f32, k: f32) -> Option<(Layer, Pen)> {
-+    let (w, h) = ((w * k).round() as u32, (h * k).round() as u32);
-+    let mut cv = Canvas::new(w, h)?;
-+    cv.clear((0, 0, 0));
-+    Some((Layer::new(w, h), Pen { cv }))
++fn blank(w: f32, h: f32, k: f32, on: &mut Sheet) -> (Layer, Pen) {
++    (on.layer((w * k).round() as u32, (h * k).round() as u32), Pen)
 +}
 +
 +/// A plate with the vehicle's name on the left of its header and its kind on the right.
-+fn plated(g: &Gauge, w: f32, h: f32, k: f32, tag: &str, a: Col) -> Option<(Layer, Pen)> {
-+    let (mut l, mut pen) = blank(w, h, k)?;
++fn plated(g: &Gauge, w: f32, h: f32, k: f32, tag: &str, a: Col, on: &mut Sheet) -> (Layer, Pen) {
++    let (mut l, mut pen) = blank(w, h, k, on);
 +    let (wf, hf) = (l.w as f32, l.h as f32);
 +    l.plate((0.0, 0.0, wf, hf), k, 0.0);
 +    let face = Face::ui(12.0 * k, true);
@@ -3627,18 +4206,7 @@ index 0000000..ae02e05
 +    let face = Face::ui(15.0 * k, true);
 +    let name = pen.fitted(&g.name.to_uppercase(), face, (wf - 42.0 * k - tag_w).max(20.0 * k));
 +    pen.text(&mut l, &name, face, 15.0 * k, 18.0 * k, 0.0, INK, 1.0);
-+    Some((l, pen))
-+}
-+
-+impl Layer {
-+    /// Has the light things in `r` stay light on the day's glass too (they lie on a dark box).
-+    fn keep_light(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32)) {
-+        for y in (y0 as i32).max(0)..(y1.ceil() as i32).min(self.h) {
-+            for x in (x0 as i32).max(0)..(x1.ceil() as i32).min(self.w) {
-+                self.glass[(y * self.w + x) as usize][3] = 0.0;
-+            }
-+        }
-+    }
++    (l, pen)
 +}
 +
 +fn knots(g: &Gauge) -> u32 {
@@ -3664,8 +4232,8 @@ index 0000000..ae02e05
 +
 +// ---- Minimal --------------------------------------------------------------------------------
 +
-+fn minimal(g: &Gauge, k: f32, family: Family, b: Col) -> Option<Layer> {
-+    let (mut l, mut pen) = blank(248.0, 72.0, k)?;
++fn minimal(g: &Gauge, k: f32, family: Family, b: Col, on: &mut Sheet) -> Option<Layer> {
++    let (mut l, mut pen) = blank(248.0, 72.0, k, on);
 +    let (wf, hf) = (l.w as f32, l.h as f32);
 +    l.plate((0.0, 0.0, wf, hf), k, 0.0);
 +    let mid = hf / 2.0;
@@ -3773,8 +4341,8 @@ index 0000000..ae02e05
 +    l.circle(at, 4.8 * k, if on { RED } else { INK }, if on { 1.0 } else { 0.16 });
 +}
 +
-+fn dashboard(g: &Gauge, k: f32, tag: &str, a: Col, b: Col) -> Option<Layer> {
-+    let (mut l, mut pen) = plated(g, 520.0, 238.0, k, tag, a)?;
++fn dashboard(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Option<Layer> {
++    let (mut l, mut pen) = plated(g, 520.0, 238.0, k, tag, a, on);
 +    let mid = l.w as f32 / 2.0;
 +    let r = 92.0 * k;
 +    let (speed, top) = (in_unit(g, g.kmh), in_unit(g, g.top_kmh));
@@ -3821,15 +4389,24 @@ index 0000000..ae02e05
 +        return;
 +    }
 +    // Faint ink: drawn on its own and laid in thin, as the icons are drawn solid.
-+    let mut faint = Layer::new(l.w as u32, l.h as u32);
-+    icon(&mut faint, name, at, s, INK);
-+    let reach = s;
-+    for y in ((at.1 - reach) as i32).max(0)..((at.1 + reach) as i32).min(l.h) {
-+        for x in ((at.0 - reach) as i32).max(0)..((at.0 + reach) as i32).min(l.w) {
-+            let alpha = faint.px[(y * l.w + x) as usize][3];
-+            l.put(x, y, INK, alpha * 0.2);
-+        }
++    let area = (((at.0 - s) as i32).max(0), ((at.1 - s) as i32).max(0), ((at.0 + s) as i32).min(l.w), ((at.1 + s) as i32).min(l.h));
++    if area.0 >= area.2 || area.1 >= area.3 {
++        return;
 +    }
++    let mark = layer::mark_of(20 + u64::from(bit), &[at.0, at.1, s]);
++    let mut faint = None;
++    l.tiles(area, mark, |_, _| Some(0), |l, (x0, y0, x1, y1)| {
++        let faint = faint.get_or_insert_with(|| {
++            let mut f = Layer::piece((area.0, area.1), (area.2 - area.0, area.3 - area.1));
++            icon(&mut f, name, at, s, INK);
++            f
++        });
++        for y in y0..y1 {
++            for x in x0..x1 {
++                l.put(x, y, INK, faint.alpha(x, y) * 0.2);
++            }
++        }
++    });
 +}
 +
 +/// The gear in a large badge.
@@ -3840,8 +4417,8 @@ index 0000000..ae02e05
 +}
 +
 +/// A motorcycle's dashboard: one large rev counter with the speed in it.
-+fn rev_counter(g: &Gauge, k: f32, tag: &str, a: Col, b: Col) -> Option<Layer> {
-+    let (mut l, mut pen) = plated(g, 300.0, 262.0, k, tag, a)?;
++fn rev_counter(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Option<Layer> {
++    let (mut l, mut pen) = plated(g, 300.0, 262.0, k, tag, a, on);
 +    let mid = l.w as f32 / 2.0;
 +    let d = rev_dial(g, (mid, 146.0 * k), 106.0 * k);
 +    dial(&mut l, &mut pen, k, &d, a, b);
@@ -3878,7 +4455,8 @@ index 0000000..ae02e05
 +        let (qx, qy) = ((fx - cx).abs() - half + round, (fy - cy).abs() - half + round);
 +        cover((qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - round)
 +    };
-+    l.each(r, |fx, fy| {
++    let mark = layer::mark_of(50, &[cx, cy, half, k, pitch, sky.0, sky.1]);
++    l.each(r, mark, |fx, fy| {
 +        let up = (fx - cx) * sky.0 + (fy - cy) * sky.1 + pitch * per_deg;
 +        let ground = cover(up);
 +        let depth = (up.abs() / (2.0 * half)).min(1.0);
@@ -3891,7 +4469,7 @@ index 0000000..ae02e05
 +    };
 +    let seen = |(x, y): (f32, f32)| ((half - (x - cx).abs().max((y - cy).abs())) / (14.0 * k)).clamp(0.0, 1.0);
 +    // The horizon, across.
-+    l.each(r, |fx, fy| {
++    l.each(r, mark ^ 1, |fx, fy| {
 +        let up = (fx - cx) * sky.0 + (fy - cy) * sky.1 + pitch * per_deg;
 +        let c = cover(up.abs() - 0.9 * k) * inside(fx, fy);
 +        (c > 0.0).then_some((PAPER, c))
@@ -3925,13 +4503,7 @@ index 0000000..ae02e05
 +#[allow(clippy::too_many_arguments)]
 +fn tape(l: &mut Layer, pen: &mut Pen, k: f32, (x0, y0, x1, y1): (f32, f32, f32, f32), value: i32, per: f32, step: i32, label: i32, marks_right: bool) {
 +    let mid = (y0 + y1) / 2.0;
-+    for y in y0 as i32..y1 as i32 {
-+        for x in x0 as i32..x1 as i32 {
-+            if x >= 0 && y >= 0 && x < l.w && y < l.h {
-+                l.glass[(y * l.w + x) as usize][1] = 1.0;
-+            }
-+        }
-+    }
++    l.each_glass((x0 as i32, y0 as i32, x1 as i32, y1 as i32), layer::mark_of(51, &[x0, y0, x1, y1]), |_, _| Some(0), |_, _, g| g[1] = 1.0);
 +    let half = (y1 - y0) / 2.0;
 +    let reach = (half / (per * k)).ceil() as i32;
 +    let face = Face::ui(12.0 * k, true);
@@ -3967,8 +4539,8 @@ index 0000000..ae02e05
 +
 +/// An aircraft's dashboard: the horizon between the speed's and the height's tapes, the compass
 +/// under them.
-+fn instruments(g: &Gauge, k: f32, tag: &str, a: Col, b: Col) -> Option<Layer> {
-+    let (mut l, mut pen) = plated(g, 440.0, 300.0, k, tag, a)?;
++fn instruments(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Option<Layer> {
++    let (mut l, mut pen) = plated(g, 440.0, 300.0, k, tag, a, on);
 +    let (w, mid) = (l.w as f32, l.w as f32 / 2.0);
 +    let (top, bottom) = (58.0 * k, 226.0 * k);
 +    let label = Face::ui(11.0 * k, true);
@@ -4007,14 +4579,8 @@ index 0000000..ae02e05
 +    icon(l, name, at, s, c);
 +}
 +
-+/// No glass and no ink that turns dark by day: light at every hour.
-+pub(super) fn bare(mut l: Layer) -> Option<Layer> {
-+    l.glass.fill([0.0; 4]);
-+    Some(l)
-+}
-+
-+fn windshield(g: &Gauge, k: f32, family: Family) -> Option<Layer> {
-+    let (mut l, mut pen) = blank(400.0, 178.0, k)?;
++fn windshield(g: &Gauge, k: f32, family: Family, on: &mut Sheet) -> Option<Layer> {
++    let (mut l, mut pen) = blank(400.0, 178.0, k, on);
 +    let mid = l.w as f32 / 2.0;
 +    let (speed, unit_name) = main_speed(g, family);
 +    let nw = glow_text(&mut l, &mut pen, k, &speed.to_string(), Face::ui(88.0 * k, true), mid, 56.0 * k, 0.5, GLOW);
@@ -4055,13 +4621,15 @@ index 0000000..ae02e05
 +        glow_icon(&mut l, k, name, (x, 156.0 * k), s, lit(name));
 +        x += s + gap;
 +    }
-+    bare(l)
++    // No glass and no ink that turns dark by day: light at every hour.
++    l.bare();
++    Some(l)
 +}
 +
 +/// The Windshield style in aircraft: a pitch ladder round the horizon, the speed on its left, the
 +/// height and the climb on its right, the heading above.
-+fn pilot_view(g: &Gauge, k: f32) -> Option<Layer> {
-+    let (mut l, mut pen) = blank(560.0, 320.0, k)?;
++fn pilot_view(g: &Gauge, k: f32, on: &mut Sheet) -> Option<Layer> {
++    let (mut l, mut pen) = blank(560.0, 320.0, k, on);
 +    let w = l.w as f32;
 +    let (cx, cy) = (w / 2.0, 182.0 * k);
 +    compass(&mut l, &mut pen, k, (cx - 130.0 * k, cx + 130.0 * k), 22.0 * k, g.heading as f32, GLOW);
@@ -4115,7 +4683,9 @@ index 0000000..ae02e05
 +    }
 +    glow_text(&mut l, &mut pen, k, &climb_text(g), label, w - 64.0 * k, cy + 39.0 * k, 0.5, GLOW);
 +    glow_text(&mut l, &mut pen, k, &format!("{} {}", in_unit(g, g.kmh), unit(g)), label, 64.0 * k, cy + 39.0 * k, 0.5, GLOW);
-+    bare(l)
++    // No glass and no ink that turns dark by day: light at every hour.
++    l.bare();
++    Some(l)
 +}
 diff --git a/crates/larp-gpu/src/overlay/evail/glass.rs b/crates/larp-gpu/src/overlay/evail/glass.rs
 new file mode 100644
