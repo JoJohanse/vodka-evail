@@ -42,6 +42,9 @@ pub struct State {
     cutscene: bool,
     /// The gauge was hidden for first person at the last reading.
     first_person: bool,
+    /// The highest redline read in this vehicle (rpm, 0 none yet): the dial is scaled to it, so the
+    /// scale stays put while driving (issue 9).
+    redline: f32,
 }
 
 impl State {
@@ -109,6 +112,7 @@ impl State {
         };
         self.top = natives::vehicle_top_speed(g, handle).unwrap_or(0.0);
         self.hovering_ms = 0;
+        self.redline = 0.0;
         zrox::log!("speedometer: {:?} \"{}\" top {:.0} km/h", self.kind, self.name, self.top * 3.6);
     }
 
@@ -210,6 +214,13 @@ pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
         heading -= 360.0;
     }
     let drivetrain = v.drivetrain();
+    // The scale must not move while driving (issue 9): the highest redline read in this vehicle.
+    let redline = drivetrain.map_or(0.0, |(_, _, redline)| redline);
+    if redline > s.redline {
+        s.redline = redline;
+        let shift = v.shift_rpm().unwrap_or(f32::NAN);
+        zrox::log!("speedometer: redline {:.0} rpm (the gearbox shifts at {:.0} now)", redline, shift);
+    }
     let r = Reading {
         speed,
         kind,
@@ -221,7 +232,7 @@ pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
         // The game's gear 0 is reverse (the gauge's -1); bicycles, boats and aircraft have none.
         gear: drivetrain.map_or(i32::MIN, |(gear, _, _)| if gear == 0 { -1 } else { gear }),
         rpm: drivetrain.map_or(-1.0, |(_, rpm, _)| rpm),
-        redline: drivetrain.map_or(0.0, |(_, _, redline)| redline),
+        redline: if drivetrain.is_some() { s.redline } else { 0.0 },
         flags,
         // The key panel shows them, and the styles' lamps.
         functions: if keys || lamps { crate::functions::state(g, &v) } else { 0 },

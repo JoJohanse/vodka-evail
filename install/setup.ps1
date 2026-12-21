@@ -2,22 +2,25 @@
 # PowerShell that comes with Windows. It changes nothing outside your vodka folder and needs no
 # administrator rights.
 #
-#   install:   asks for your vodka folder and your own game file (it looks for both first), makes
-#              evail.bin from the game file, keeps vodka's own vodka.exe as vodka.exe.original, and
-#              puts DriveHUD's vodka.exe and evail.bin in place. Run it again to update.
-#   uninstall: puts vodka.exe.original back and deletes evail.bin.
+#   install:   asks for your vodka folder (it looks for it first) and puts drivehud.dll in its mods
+#              folder, as other vodka mods go. vodka.exe is not changed. Run it again to update.
+#              Coming from DriveHUD 1.x (which replaced vodka.exe): puts vodka's own vodka.exe back
+#              from vodka.exe.original and deletes evail.bin. Your keys and settings stay.
+#   uninstall: takes drivehud.dll, and the folder and log it makes, out of the mods folder.
 #
-# Paths can be given too (or dropped on install.cmd): the vodka folder, and the game file or its
-# folder, in any order. -Yes answers the questions with what was found.
+# A path can be given too (or dropped on install.cmd): the vodka folder. -Yes answers the
+# questions with what was found.
 param(
     [Parameter(Mandatory)][ValidateSet('install', 'uninstall')][string]$Do,
     [switch]$Yes,
     [Parameter(ValueFromRemainingArguments)][string[]]$Paths
 )
 $ErrorActionPreference = 'Stop'
-$VodkaVersion = '@VODKA@'
-$GameExe = 'game_scarlett_master.exe'
-# Only DriveHUD's vodka.exe has this text in it.
+$Version = '@VERSION@'
+$Dll = 'drivehud.dll'
+# Where it was turned off in the launcher's Mods tab (it renames the file).
+$OffNames = @("$Dll.off", "$Dll.disabled")
+# Only the vodka.exe of DriveHUD 1.x has this text in it.
 $Mark = 'evail-keys.ini'
 
 # A message for the player, without PowerShell's own red wall of text.
@@ -29,22 +32,11 @@ function Ask-YesNo([string]$question) {
     (Read-Host "$question [y/N]").Trim() -match '^(y|yes)$'
 }
 
-# Whether `file` is DriveHUD's vodka.exe (and not vodka's own).
-function Test-DriveHud([string]$file) {
+# Whether `file` is the vodka.exe of DriveHUD 1.x (and not vodka's own).
+function Test-OldDriveHud([string]$file) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
     $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file))
     $text.IndexOf($Mark, [StringComparison]::Ordinal) -ge 0
-}
-
-function Test-SameFile([string]$a, [string]$b) {
-    if ((Get-Item -LiteralPath $a).Length -ne (Get-Item -LiteralPath $b).Length) { return $false }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $sums = foreach ($f in $a, $b) {
-            $s = [IO.File]::OpenRead($f)
-            try { [BitConverter]::ToString($sha.ComputeHash($s)) } finally { $s.Dispose() }
-        }
-        $sums[0] -eq $sums[1]
-    } finally { $sha.Dispose() }
 }
 
 # The folder vodka.exe is in: `path` itself, its bin folder, or the folder of the file `path`.
@@ -59,17 +51,8 @@ function Get-VodkaFolder([string]$path) {
     $null
 }
 
-function Get-GameFile([string]$path) {
-    if (-not $path) { return $null }
-    $path = $path.Trim().Trim('"').TrimEnd('\')
-    if ($path -match ':$') { $path += '\' }
-    if (Test-Path -LiteralPath $path -PathType Container) { $path = Join-Path $path $GameExe }
-    if ((Split-Path -Leaf $path) -eq $GameExe -and (Test-Path -LiteralPath $path -PathType Leaf)) { return (Get-Item -LiteralPath $path).FullName }
-    $null
-}
-
-# The launcher's settings name the folders of vodka and the game. They lie beside the launcher
-# (portable) or in the user's settings folder.
+# The launcher's settings name the folder of vodka. They lie beside the launcher (portable) or in
+# the user's settings folder.
 function Read-Launcher([string[]]$folders) {
     foreach ($d in $folders) {
         if (-not $d) { continue }
@@ -87,15 +70,6 @@ function Select-Folder([string]$title) {
     $box.ShowNewFolderButton = $false
     $top = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
     if ($box.ShowDialog($top) -eq 'OK') { $box.SelectedPath }
-}
-
-function Select-Game {
-    Add-Type -AssemblyName System.Windows.Forms
-    $box = New-Object System.Windows.Forms.OpenFileDialog
-    $box.Title = "Choose your own $GameExe"
-    $box.Filter = "$GameExe|$GameExe"
-    $top = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
-    if ($box.ShowDialog($top) -eq 'OK') { $box.FileName }
 }
 
 function Find-Vodka {
@@ -121,19 +95,6 @@ function Find-Vodka {
     }
 }
 
-function Find-Game([string]$vodka) {
-    foreach ($p in $Paths) { $g = Get-GameFile $p; if ($g) { return $g } }
-    foreach ($l in @(Read-Launcher @($vodka, (Join-Path $env:APPDATA 'app.skuza.vodka')))) {
-        $g = Get-GameFile $l.gameDir
-        if ($g) { return $g }
-    }
-    if ($Yes) { Stop-Here "Your $GameExe was not found. Give its path too." }
-    Say "Choose your own $GameExe in the window that opens." White
-    $g = Get-GameFile (Select-Game)
-    if (-not $g) { Stop-Here 'No game file chosen. Nothing was changed.' }
-    $g
-}
-
 function Assert-NotRunning([string]$vodka) {
     $exe = Join-Path $vodka 'vodka.exe'
     foreach ($p in @(Get-Process -Name vodka -ErrorAction SilentlyContinue)) {
@@ -152,94 +113,87 @@ function Get-MenuKey([string]$vodka) {
     'F3'
 }
 
-function Install-DriveHud {
-    $newExe = Join-Path $PSScriptRoot 'vodka.exe'
-    $pack = Join-Path $PSScriptRoot 'evail-pack.exe'
-    foreach ($f in $newExe, $pack) {
-        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Stop-Here "$(Split-Path -Leaf $f) is missing. Unzip the whole download to a folder first, and check that your antivirus did not take it." }
-    }
-    $vodka = Find-Vodka
+# What DriveHUD 1.x put in the vodka folder: its vodka.exe (vodka's own back, when it was kept) and evail.bin.
+function Remove-OldDriveHud([string]$vodka) {
     $exe = Join-Path $vodka 'vodka.exe'
     $kept = Join-Path $vodka 'vodka.exe.original'
     $bin = Join-Path $vodka 'evail.bin'
-    Assert-NotRunning $vodka
-    # vodka.exe names no version; the launcher beside it does, and both are updated together.
-    $launcher = Join-Path $vodka 'vodka-launcher.exe'
-    if (Test-Path -LiteralPath $launcher -PathType Leaf) {
-        $has = (Get-Item -LiteralPath $launcher).VersionInfo.FileVersion
-        if ($has -and $has -notmatch ('^' + [regex]::Escape($VodkaVersion) + '(\.0)?$')) {
-            Say "This DriveHUD is made for vodka v$VodkaVersion, and this folder has v$has." Yellow
-            Say "Install vodka v$VodkaVersion first. If your vodka is newer, look for a newer DriveHUD." Yellow
-            if ($Yes -or -not (Ask-YesNo 'Install anyway? It may not work.')) { Stop-Here 'Nothing was changed.' }
-        }
-    }
-    $game = Find-Game $vodka
-    Say "vodka folder: $vodka"
-    Say "game file:    $game"
-
-    # Everything new is made beside the old files first: if a step fails, nothing has been changed.
-    $tmpBin = "$bin.new"
-    $tmpExe = "$exe.new"
-    try {
-        Say ''
-        Say 'Making evail.bin from your game file ...' White
-        # What it says is shown only when it fails. (With 'Stop', Windows' own PowerShell would take
-        # the first line on its error stream for a failure of its own.)
-        $ErrorActionPreference = 'Continue'
-        $said = & $pack $game $tmpBin 2>&1 | ForEach-Object { "$_" }
-        $ErrorActionPreference = 'Stop'
-        if ($LASTEXITCODE -ne 0) { Stop-Here "evail.bin could not be made. Nothing was changed.`n$($said -join "`n")" }
-        Copy-Item -LiteralPath $newExe -Destination $tmpExe -Force
-
-        if (Test-DriveHud $exe) {
-            if (-not (Test-Path -LiteralPath $kept)) { Say "Note: there is no vodka.exe.original here, so uninstall.cmd can't put vodka's own vodka.exe back." Yellow }
+    if (Test-OldDriveHud $exe) {
+        if ((Test-Path -LiteralPath $kept -PathType Leaf) -and -not (Test-OldDriveHud $kept)) {
+            Move-Item -LiteralPath $kept -Destination $exe -Force
+            Say "vodka's own vodka.exe is back (DriveHUD 1.x had replaced it)."
         } else {
-            if ((Test-Path -LiteralPath $kept) -and -not (Test-SameFile $kept $exe)) {
-                # From an older vodka: the one in use now is the one to go back to.
-                Move-Item -LiteralPath $kept -Destination "$kept.old" -Force
-            }
-            Copy-Item -LiteralPath $exe -Destination $kept -Force
-            Say "vodka's own vodka.exe is kept as vodka.exe.original"
+            Say "vodka.exe is still the one from DriveHUD 1.x (there is no vodka.exe.original to put back)." Yellow
+            Say "It works as it is. To get vodka's own back, install or update vodka in its launcher." Yellow
         }
-        Move-Item -LiteralPath $tmpBin -Destination $bin -Force
-        Move-Item -LiteralPath $tmpExe -Destination $exe -Force
-    } finally {
-        foreach ($f in $tmpBin, $tmpExe) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
     }
+    if (Test-Path -LiteralPath $bin -PathType Leaf) {
+        Remove-Item -LiteralPath $bin -Force
+        Say 'evail.bin (from DriveHUD 1.x) is deleted: it is not needed any more.'
+    }
+}
+
+function Install-DriveHud {
+    $new = Join-Path $PSScriptRoot $Dll
+    if (-not (Test-Path -LiteralPath $new -PathType Leaf)) { Stop-Here "$Dll is missing. Unzip the whole download to a folder first, and check that your antivirus did not take it." }
+    $vodka = Find-Vodka
+    Assert-NotRunning $vodka
+    Say "vodka folder: $vodka"
+    # vodka loads every .dll in this folder, as it does other mods.
+    $mods = Join-Path $vodka 'mods'
+    New-Item -ItemType Directory -Force -Path $mods | Out-Null
+    $target = Join-Path $mods $Dll
+    $off = $null
+    if (-not (Test-Path -LiteralPath $target)) {
+        $off = $OffNames | ForEach-Object { Join-Path $mods $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($off) { $target = $off }
+    }
+    # The new file beside the old one first: if the copy fails, nothing has been changed.
+    $tmp = "$target.new"
+    try {
+        Copy-Item -LiteralPath $new -Destination $tmp -Force
+        Move-Item -LiteralPath $tmp -Destination $target -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    }
+    Say "DriveHUD $Version is in $mods"
+    Remove-OldDriveHud $vodka
     $key = Get-MenuKey $vodka
     Say ''
-    Say "Done. Start vodka as usual and get in a vehicle: the speedometer shows." Green
+    if ($off) {
+        Say "Done, but DriveHUD is turned off in the launcher's Mods tab: turn it on there to use it." Yellow
+    } else {
+        Say 'Done. Start vodka as usual and get in a vehicle: the speedometer shows.' Green
+    }
     Say "$key opens the menu (on a controller: hold the right stick in, then press d-pad down)." Green
-    Say "evail.bin holds a few bytes of your own game file: don't share it."
-    Say 'After a vodka update, get the DriveHUD for that version. uninstall.cmd takes DriveHUD out again.'
+    Say "It works beside other mods, and goes on working after a vodka update. The launcher's Mods tab turns it on and off."
+    Say 'uninstall.cmd takes it out again.'
 }
 
 function Uninstall-DriveHud {
     $vodka = Find-Vodka
-    $exe = Join-Path $vodka 'vodka.exe'
-    $kept = Join-Path $vodka 'vodka.exe.original'
-    $bin = Join-Path $vodka 'evail.bin'
     Assert-NotRunning $vodka
-    $ours = Test-DriveHud $exe
-    if (-not $ours -and -not (Test-Path -LiteralPath $bin)) { Stop-Here "DriveHUD is not in $vodka. Nothing was changed." }
-    if (-not (Ask-YesNo "Take DriveHUD out of $vodka ?")) { if (-not $Yes) { Stop-Here 'Nothing was changed.' } }
-    if ($ours -and (Test-Path -LiteralPath $kept) -and -not (Test-DriveHud $kept)) {
-        Move-Item -LiteralPath $kept -Destination $exe -Force
-        Say "vodka's own vodka.exe is back."
-    } elseif ($ours) {
-        Say "There is no vodka.exe.original to put back. vodka works as it is now, without DriveHUD." Yellow
-        Say "To get vodka's own vodka.exe back, install vodka v$VodkaVersion again." Yellow
-    } else {
-        Say "vodka.exe is vodka's own already: left as it is."
+    $mods = Join-Path $vodka 'mods'
+    $files = @($Dll) + $OffNames + @('DriveHUD.log') | ForEach-Object { Join-Path $mods $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    $folder = Join-Path $mods 'drivehud'
+    $old = (Test-OldDriveHud (Join-Path $vodka 'vodka.exe')) -or (Test-Path -LiteralPath (Join-Path $vodka 'evail.bin'))
+    if (-not $files -and -not (Test-Path -LiteralPath $folder) -and -not $old) { Stop-Here "DriveHUD is not in $vodka. Nothing was changed." }
+    if (-not (Ask-YesNo "Take DriveHUD out of $vodka ?")) { Stop-Here 'Nothing was changed.' }
+    foreach ($f in $files) { Remove-Item -LiteralPath $f -Force }
+    # The folder DriveHUD makes for the part of it that runs in the game: only that part is in it.
+    if (Test-Path -LiteralPath $folder) {
+        Get-ChildItem -LiteralPath $folder -File -Filter 'zrox_speedometer*.dll' | Remove-Item -Force
+        if (-not (Get-ChildItem -LiteralPath $folder -Force)) { Remove-Item -LiteralPath $folder -Force }
     }
-    if (Test-Path -LiteralPath $bin) { Remove-Item -LiteralPath $bin -Force; Say 'evail.bin is deleted.' }
+    if ($files) { Say "drivehud.dll is out of $mods" }
+    Remove-OldDriveHud $vodka
     Say ''
-    Say 'Done. DriveHUD is out. Your own keys are still in evail-keys.ini, if you install it again.' Green
+    Say 'Done. DriveHUD is out. Your keys stay in evail-keys.ini and your settings in the game folder, if you install it again.' Green
 }
 
 $code = 0
 Say ''
-Say "Evail's DriveHUD for vodka v$VodkaVersion" Cyan
+Say "Evail's DriveHUD $Version" Cyan
 Say ''
 try {
     if ($Do -eq 'install') { Install-DriveHud } else { Uninstall-DriveHud }

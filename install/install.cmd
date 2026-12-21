@@ -1,5 +1,5 @@
 @echo off
-rem Installs Evail's DriveHUD into your vodka folder (or updates it). Double-click it and follow the text.
+rem Puts Evail's DriveHUD in vodka's mods folder (or updates it). Double-click it and follow the text.
 if not exist "%~dp0files\setup.ps1" goto unzip
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0files\setup.ps1" install %*
 set "CODE=%ERRORLEVEL%"

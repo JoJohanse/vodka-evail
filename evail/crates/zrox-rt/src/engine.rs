@@ -756,12 +756,22 @@ pub unsafe fn vehicle_component_slots(veh: usize) -> Option<usize> {
     (damage != 0 && same(1, damage) && same(0x1C, parts)).then_some(cols)
 }
 
+/// rad/s to rpm.
+const RPM_PER_RAD_S: f32 = 60.0 / core::f32::consts::TAU;
+
 /// The vehicle's engaged gear (0 reverse, 1.. forward), engine speed and redline (rpm), found by
 /// test drives (2026-12-14 evening): the transmission component (slot 0x10, 0x108 bytes) holds the
-/// engaged gear (i32 at 0xE0; the gear it is shifting to at 0xDC) and the redline (f32 rpm at
-/// 0xC8: 5952 in a Dubsta), the engine component (slot 0x12, 0x218 bytes) the engine speed (f32
-/// rad/s at 0x12C: 0 off, 83.8 = 800 rpm idle, ~620 at the redline). `None` for a vehicle without
-/// them (bicycles, boats, aircraft) or values out of reason.
+/// engaged gear (i32 at 0xE0; the gear it is shifting to at 0xDC), the engine component (slot
+/// 0x12, 0x218 bytes) the engine speed (f32 rad/s at 0x12C: 0 off, 83.8 = 800 rpm idle).
+///
+/// The redline is the engine's rev limit (f32 rad/s at 0x168 of the engine component: 670.2 =
+/// 6400 rpm in a Dubsta, the same in every gear and drive, and the engine never went above it).
+/// Up to DriveHUD v1.3.3 it was the f32 rpm at 0xC8 of the transmission, but that is where the
+/// automatic gearbox plans its next upshift (5952 in a Dubsta at full throttle): it moves with
+/// the throttle, and the dial's scale moved with it (issue 9). That value is the fallback for a
+/// vehicle whose limit is out of reason; [`vehicle_shift_rpm`] reads it.
+///
+/// `None` for a vehicle without them (bicycles, boats, aircraft) or values out of reason.
 ///
 /// # Safety
 /// `veh` must be a live `CVehicle`.
@@ -773,10 +783,28 @@ pub unsafe fn vehicle_drivetrain(veh: usize) -> Option<(i32, f32, f32)> {
         return None;
     }
     let gear = rd::<i32>(gearbox + 0xE0);
-    let redline = rd::<f32>(gearbox + 0xC8);
-    let rpm = rd::<f32>(engine + 0x12C) * (60.0 / core::f32::consts::TAU);
-    let sane = (0..=12).contains(&gear) && (1000.0..=20_000.0).contains(&redline) && (0.0..=30_000.0).contains(&rpm);
+    let shift = rd::<f32>(gearbox + 0xC8);
+    let limit = if engine_size >= 0x16C { rd::<f32>(engine + 0x168) * RPM_PER_RAD_S } else { f32::NAN };
+    let rpm = rd::<f32>(engine + 0x12C) * RPM_PER_RAD_S;
+    let sane_rpm = |v: f32| (1000.0..=20_000.0).contains(&v);
+    let redline = if sane_rpm(limit) { limit } else { shift };
+    let sane = (0..=12).contains(&gear) && sane_rpm(redline) && (0.0..=30_000.0).contains(&rpm);
     sane.then_some((gear, rpm, redline))
+}
+
+/// Where the automatic gearbox plans its next upshift (rpm, f32 at 0xC8 of the transmission
+/// component; it moves with the throttle): see [`vehicle_drivetrain`].
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn vehicle_shift_rpm(veh: usize) -> Option<f32> {
+    let cols = vehicle_component_slots(veh)?;
+    let (gearbox, gearbox_size) = vehicle_component(veh, 0x10, cols)?;
+    if gearbox_size < 0xCC {
+        return None;
+    }
+    let shift = rd::<f32>(gearbox + 0xC8);
+    (0.0..=30_000.0).contains(&shift).then_some(shift)
 }
 
 /// Puts the vehicle back on its wheels, keeping its heading. `false` if this vehicle class doesn't

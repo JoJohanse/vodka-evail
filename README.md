@@ -4,8 +4,9 @@
 
 **Evail's DriveHUD** (formerly **Evail Speedometer**) is a speedometer and GPS HUD mod for GTA VI on PC:
 a speedometer in four styles, your GPS route next to it and out in the world, a key panel for the
-vehicle's functions and a small settings menu of its own (F3). It is built into
-[vodka](https://github.com/skuza-oss/vodka) v0.8.1.
+vehicle's functions and a small settings menu of its own (F3). It is a mod for
+[vodka](https://github.com/skuza-oss/vodka): one file, `drivehud.dll`, in vodka's `mods` folder.
+Since v2.0.0 it no longer replaces `vodka.exe`, so it works beside other mods and goes on working after a vodka update.
 
 It is not a mod menu: no spawning and no cheats, only what you see while driving and the vehicle's own functions.
 
@@ -77,46 +78,47 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
     `bindings.ini` leaves free.
   - If a key is already used in your `bindings.ini`, the menu says what it does in the game and
     asks you to press it again before taking it.
-- **Aim speed follows the zoom** (in the vodka patch): the mouse slows down in scopes and focus.
 
 ## Before you start
 
-- This works only in **vodka v0.8.1** with the `vodka.exe` from this repository (the download or your own build). The patch in `vodka/` changes vodka's own code to load DriveHUD and draw it, so it does not work in other ports or other vodka versions as it is.
+- **vodka** with the game's **build 1.0.2.1**. DriveHUD is tested with vodka v0.8.1, as plain vodka maps the game and with the game at its own base address. Forks of vodka that load mods from the same `mods` folder should work too, but are not tested.
 - **Single player only.**
-- You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository. `evail.bin` is made on your PC from your own `game_scarlett_master.exe` and holds a few bytes of it, so don't share it.
+- You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository or the download: DriveHUD reads the game in memory while it runs. If the game is another build, DriveHUD stays out and says so in `mods\DriveHUD.log`.
+- **Other mods**: DriveHUD works beside the other mods in the `mods` folder. It is tested together with ViceHook and its plugins.
 
 ## Download (no building)
 
-1. Install vodka v0.8.1 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
+1. Install vodka the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
 2. Download the zip from this repository's [Releases](https://github.com/evaildev/vodka-evail/releases) and unzip it to a folder.
-3. Double-click **`install.cmd`**. It finds your vodka folder and your own `game_scarlett_master.exe`, or asks for them. Then it makes `evail.bin`, keeps vodka's own `vodka.exe` as `vodka.exe.original` and puts DriveHUD in place.
+3. Double-click **`install.cmd`**. It finds your vodka folder, or asks for it, and puts `drivehud.dll` in its `mods` folder. `vodka.exe` is not changed.
 4. Start vodka as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
 
-**To remove it**, double-click **`uninstall.cmd`**: it puts vodka's own `vodka.exe` back and deletes `evail.bin`.
+**By hand**: copy `files\drivehud.dll` into the `mods` folder beside your `vodka.exe` (make the folder if it is not there). That is all.
 
-Both need no administrator rights and change only your vodka folder. They start [`setup.ps1`](install/setup.ps1), which you can read first. `INSTALL.txt` in the download also says how to do it by hand.
+**To turn it off**, use the vodka launcher's **Mods** tab. **To remove it**, double-click **`uninstall.cmd`**, or delete `drivehud.dll`, the `drivehud` folder and `DriveHUD.log` from the `mods` folder.
 
-The download has no game files and no `evail.bin`: `evail-pack.exe` (started by `install.cmd`) makes it on your PC from your own game file. Its `vodka.exe` is vodka v0.8.1 built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
-
-## Build it yourself
-
-1. Install vodka v0.8.1 the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
-2. Install [Git](https://git-scm.com), [Rust](https://rustup.rs) and the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (the C++ workload).
-3. In PowerShell, in this folder:
-   ```powershell
-   .\build.ps1 -Game "D:\path\to\game_scarlett_master.exe"
-   ```
-   It clones vodka v0.8.1, applies the patch, builds `vodka.exe`, builds DriveHUD and makes `evail.bin`. It takes 10 to 30 minutes and about 15 GB of free space.
-4. Copy `out\vodka.exe` and `out\evail.bin` next to the `vodka.exe` of your vodka install. Keep a copy of the original `vodka.exe`.
-5. Start vodka as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
-
-To remove your own build, put the original `vodka.exe` back and delete `evail.bin`.
+`install.cmd` and `uninstall.cmd` need no administrator rights and change only your vodka folder. They start [`setup.ps1`](install/setup.ps1), which you can read first. The download's `drivehud.dll` is built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
 
 ## Updating
 
-From an older version, also from Evail Speedometer: update vodka to v0.8.1 first, then run `install.cmd` from the new download (or replace both `vodka.exe` and `evail.bin`). Your settings and keys are kept. When vodka updates itself, it puts its own `vodka.exe` back: get the DriveHUD for that version and run `install.cmd` again.
+- **From DriveHUD 1.x or Evail Speedometer** (which replaced `vodka.exe`): run `install.cmd` from the new download. It puts vodka's own `vodka.exe` back (from `vodka.exe.original`) and deletes `evail.bin`, which is not needed any more. Your settings and keys are kept.
+- **A new DriveHUD**: run `install.cmd` again, or replace `drivehud.dll` in the `mods` folder.
+- **A new vodka**: nothing to do. DriveHUD stays in the `mods` folder and goes on working, as long as the game is the same build.
 
-To start once without DriveHUD, set `LARP_EVAIL=0`.
+## Build it yourself
+
+1. Install [Rust](https://rustup.rs) and the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (the C++ workload).
+2. In PowerShell, in this folder:
+   ```powershell
+   .\build.ps1
+   ```
+   It builds the DriveHUD mod (`evail\`) and `drivehud.dll` (`drivehud\`), which carries it. It takes a few minutes.
+3. Copy `out\drivehud.dll` into the `mods` folder beside your `vodka.exe`.
+4. Start vodka as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
+
+## How it works
+
+When vodka starts, it loads `drivehud.dll` with its other mods. DriveHUD waits for the game, checks that it is build 1.0.2.1 by looking at the game's code in memory (it knows what vodka's own loader and other mods change there, and stays out if anything else is different), and links its mod (`zrox_speedometer.dll`, written to `mods\drivehud\`) into the game. The HUD is drawn on the game's own Direct3D 12 frames, under the game's interface where it can be.
 
 ## Keys in the menu
 
@@ -143,8 +145,9 @@ is open, the game gets neither the keyboard nor the controller.
 
 ## Credits
 
-- **Z-ROX 0.2.7** (GPL-3.0-or-later): the mod runtime DriveHUD runs on (`evail/`).
-- **vodka** by skuza (GPL-3.0), a fork of **larp**: the port this builds on.
+- **Z-ROX 0.2.7** (GPL-3.0-or-later): the mod runtime DriveHUD runs on (`evail/`), and the way a mod is linked into the game.
+- **vodka** by skuza (GPL-3.0), a fork of **larp**: the port DriveHUD is made for.
+- **[MinHook](https://github.com/TsudaKageyu/minhook)** by Tsuda Kageyu (BSD-2-Clause): the hooks, built into `drivehud.dll` (`drivehud/minhook`).
 - **[CptnTrainer](https://github.com/CptnMathh/CptnTrainer)** by CptnMathh (GPL-3.0-or-later): the vehicle list and the way the game's commands are called.
 - **[GPS Heads-Up Display](https://github.com/garuspl/gta6-gps-hud)** by garuspl, a mod for VISE that had the route as arrows on the road first: which of the game's own markers they are, and where the route lies in memory, were learned from it. No code from it is used here.
 - **[MKTrainerVI](https://github.com/mikakod/MKTrainerVI)** by mikakod (GPL-3.0): how the game is asked whether the player is in first person.

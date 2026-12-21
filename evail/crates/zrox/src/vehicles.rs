@@ -119,6 +119,14 @@ impl<'g> Vehicle<'g> {
         unsafe { zrox_rt::engine::vehicle_drivetrain(veh) }
     }
 
+    /// Where the automatic gearbox plans its next upshift, in rpm (it moves with the throttle; the
+    /// redline of [`Vehicle::drivetrain`] does not). `None` for vehicles without a gearbox.
+    pub fn shift_rpm(&self) -> Option<f32> {
+        let veh = self.live().ok()?;
+        // SAFETY: as in `drivetrain`.
+        unsafe { zrox_rt::engine::vehicle_shift_rpm(veh) }
+    }
+
     /// Whether the engine is on.
     pub fn is_engine_on(&self) -> Result<bool> {
         let mut a = Args::new();
