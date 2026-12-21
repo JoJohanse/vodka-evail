@@ -63,6 +63,33 @@ function Read-Launcher([string[]]$folders) {
     }
 }
 
+# A launcher unzipped by hand (portable) keeps its settings beside vodka-launcher.exe, which can be
+# anywhere: its folder is found by a shortcut to it (desktop, Start menu) or by the launcher or the
+# game running now. Folders that hold vodka-launcher.exe or vodka.exe.
+function Get-LauncherFolders {
+    $exes = @()
+    foreach ($p in @(Get-Process -Name 'vodka-launcher', 'vodka' -ErrorAction SilentlyContinue)) {
+        $at = try { $p.Path } catch { $null }
+        if ($at) { $exes += $at }
+    }
+    $shell = try { New-Object -ComObject WScript.Shell } catch { $null }
+    if ($shell) {
+        $places = 'Desktop', 'CommonDesktopDirectory', 'Programs', 'CommonPrograms' | ForEach-Object { [Environment]::GetFolderPath($_) }
+        foreach ($place in $places) {
+            if (-not $place -or -not (Test-Path -LiteralPath $place -PathType Container)) { continue }
+            foreach ($link in @(Get-ChildItem -LiteralPath $place -Filter '*.lnk' -Recurse -Depth 2 -ErrorAction SilentlyContinue)) {
+                $target = try { $shell.CreateShortcut($link.FullName).TargetPath } catch { $null }
+                if ($target) { $exes += $target }
+            }
+        }
+    }
+    foreach ($exe in $exes) {
+        $d = try { Split-Path -Parent $exe } catch { $null }
+        if (-not $d) { continue }
+        if ((Test-Path -LiteralPath (Join-Path $d 'vodka-launcher.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $d 'vodka.exe') -PathType Leaf)) { $d }
+    }
+}
+
 function Select-Folder([string]$title) {
     Add-Type -AssemblyName System.Windows.Forms
     $box = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -74,11 +101,16 @@ function Select-Folder([string]$title) {
 
 function Find-Vodka {
     foreach ($p in $Paths) { $d = Get-VodkaFolder $p; if ($d) { return $d } }
+    # A folder given that is not vodka's: say so, never go on to another one.
+    if ($Paths) { Stop-Here "There is no vodka.exe in $($Paths -join ', ') (nor in its bin folder). Nothing was changed." }
     $reg = (Get-ItemProperty -Path 'HKCU:\Software\VODKA' -ErrorAction SilentlyContinue).InstallDir
+    $launchers = @(Get-LauncherFolders | Select-Object -Unique)
     $found = @()
-    foreach ($l in @(Read-Launcher @((Join-Path $env:APPDATA 'app.skuza.vodka'), $reg))) { $found += Get-VodkaFolder $l.larpExe }
+    # The vodka.exe the launcher starts comes first: it is the one in use.
+    foreach ($l in @(Read-Launcher (@((Join-Path $env:APPDATA 'app.skuza.vodka'), $reg) + $launchers))) { $found += Get-VodkaFolder $l.larpExe }
     $found += Get-VodkaFolder $reg
     $found += Get-VodkaFolder (Join-Path $env:LOCALAPPDATA 'VODKA')
+    foreach ($d in $launchers) { $found += Get-VodkaFolder $d }
     foreach ($d in ($found | Where-Object { $_ } | Select-Object -Unique)) {
         Say "Found vodka in: $d" White
         if ($Yes) { return $d }
