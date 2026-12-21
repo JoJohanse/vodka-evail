@@ -2,7 +2,7 @@
 
 ![Evail's DriveHUD](images/banner-speedometer.jpg)
 
-**Evail's DriveHUD** (formerly **Evail Speedometer**) is a speedometer and GPS HUD mod for GTA VI on PC:
+**Evail's DriveHUD** is a speedometer and GPS HUD mod for GTA VI on PC:
 a speedometer in four styles, your GPS route next to it and out in the world, a key panel for the
 vehicle's functions and a small settings menu of its own (F3). It is a mod for
 [vodka](https://github.com/skuza-oss/vodka): one file, `drivehud.dll`, in vodka's `mods` folder.

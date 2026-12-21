@@ -126,14 +126,14 @@ foreach ($f in @(('install.cmd', $dir), ('uninstall.cmd', $dir), ('setup.ps1', $
     [IO.File]::WriteAllText((Join-Path $f[1] $f[0]), $t)
 }
 $txt = @"
-Evail's DriveHUD $Version (formerly Evail Speedometer)
+Evail's DriveHUD $Version
 A speedometer in four styles, your GPS route, a key panel and a small settings menu (F3), for GTA VI in vodka.
 Since v2.0.0 it is a mod in vodka's mods folder: it no longer replaces vodka.exe, works beside other mods,
 and goes on working after a vodka update.
 
 INSTALL
 1. Install vodka (https://github.com/skuza-oss/vodka/releases) and check that the game runs.
-   DriveHUD is made for the game's build 1.0.2.1 and tested with vodka v0.8.1.
+   DriveHUD is made for the game's build 1.0.2.1 and tested with vodka v0.8.1 and v0.9.0-rc.4.
 2. Unzip this download to a folder, and double-click install.cmd.
    It finds your vodka folder (or asks for it) and puts drivehud.dll in its mods folder.
    Coming from DriveHUD 1.x? It also puts vodka's own vodka.exe back and deletes evail.bin.

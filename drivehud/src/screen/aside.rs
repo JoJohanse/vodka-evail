@@ -82,6 +82,11 @@ const DOWN_AFTER: Duration = Duration::from_secs(2);
 /// For so many looks the gauge does not fade for what it may be about to go above: a card takes a
 /// moment to come up, and where its top ends is not known before.
 const RISING_LOOKS: u32 = 8;
+/// What the gauge stands above may be there still and not be seen: it is only seen where it differs
+/// from what is behind it, and that was the gauge before it went up (2026-12-21: the idle camera's
+/// black bar over a picture as black, a call's card as grey as the road behind it). The gauge goes
+/// down only once the rows it lay in look otherwise, by so much (of 1, on the average).
+const BAND_MOVED: f32 = 0.03;
 
 /// How the gauge is faded for this present: `fade` toward its right side (0 not, 1 as far as it
 /// goes), `all` how much of it goes (0 the right side, 1 the whole gauge), `lift` how far above its
@@ -101,13 +106,16 @@ impl Way {
 }
 
 /// A row of what a look found: how many of its texels are drawn on, how many of those in the
-/// gauge's left third, and whether a plate goes through it, or a card across all of the gauge.
+/// gauge's left third, how many are drawn on at least faintly, whether a plate goes through it, or
+/// a card across all of the gauge, and how light the row is as shown (the game's interface on it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Row {
     shows: u16,
     left: u16,
+    marks: u16,
     plate: bool,
     card: bool,
+    shade: f32,
 }
 
 /// What a look found: the rows read, from the top; the gauge's own place is the lowest `home` of
@@ -147,7 +155,7 @@ impl Seen {
         let near = (PLATE_NEAR * self.tall) as usize;
         let mut gap = 0;
         for i in (0..top).rev() {
-            if self.rows[i].shows >= ROW_SHOWS {
+            if self.rows[i].marks >= ROW_SHOWS {
                 (top, gap) = (i, 0);
             } else {
                 gap += 1;
@@ -162,6 +170,18 @@ impl Seen {
         }
         let room = (self.rows.len() - self.home) as f32 / self.tall;
         (high + ABOVE).min(room)
+    }
+
+    /// How light the rows are that what the gauge stands `lift` above lies in, as shown.
+    fn band(&self, lift: f32) -> Vec<f32> {
+        let n = (((lift - ABOVE) * self.tall).round().max(0.0) as usize).min(self.rows.len());
+        self.rows[self.rows.len() - n..].iter().map(|r| r.shade).collect()
+    }
+
+    /// Whether those rows look otherwise now than `kept`.
+    fn band_moved(&self, lift: f32, kept: &[f32]) -> bool {
+        let now = self.band(lift);
+        now.len() != kept.len() || now.iter().zip(kept).map(|(a, b)| (a - b).abs()).sum::<f32>() / now.len().max(1) as f32 > BAND_MOVED
     }
 }
 
@@ -192,6 +212,8 @@ struct Motion {
     higher: u32,
     wanted: f32,
     lower_since: Option<Instant>,
+    /// How the rows looked that what it stands above lay in, when it was last seen.
+    band: Vec<f32>,
     /// The last look's answer.
     heard: Option<Instant>,
     /// The last step, and the first since the gauge shows.
@@ -214,6 +236,7 @@ impl Motion {
             higher: 0,
             wanted: 0.0,
             lower_since: None,
+            band: Vec::new(),
             heard: None,
             at: None,
             since: None,
@@ -226,10 +249,11 @@ impl Motion {
     }
 
     /// A look's answer about how far up it is to stand.
-    fn hear_lift(&mut self, want: f32, first: bool, now: Instant) {
+    fn hear_lift(&mut self, seen: &Seen, first: bool, now: Instant) {
+        let want = seen.above();
         let to = self.lift[1];
         if first {
-            (self.lift, self.lifted) = ([want; 2], 1.0);
+            (self.lift, self.lifted, self.band) = ([want; 2], 1.0, seen.band(want));
             return;
         }
         if want > to + SAME_LIFT {
@@ -240,12 +264,20 @@ impl Motion {
         }
         self.wanted = want;
         if want < to - SAME_LIFT {
-            self.lower_since.get_or_insert(now);
+            // Not seen is not gone: only rows that look otherwise now tell that it is.
+            if self.band.is_empty() || seen.band_moved(to, &self.band) {
+                self.lower_since.get_or_insert(now);
+            } else {
+                self.lower_since = None;
+            }
         } else {
             self.lower_since = None;
+            if to > 0.0 {
+                self.band = seen.band(to);
+            }
         }
         if self.higher >= FOUND_LOOKS || self.lower_since.is_some_and(|at| now.duration_since(at) >= DOWN_AFTER) {
-            (self.lift, self.lifted) = ([self.lift_now(), want], 0.0);
+            (self.lift, self.lifted, self.band) = ([self.lift_now(), want], 0.0, seen.band(want));
             (self.rising, self.higher, self.lower_since) = (0, 0, None);
         }
     }
@@ -254,7 +286,7 @@ impl Motion {
     fn hear(&mut self, seen: &Seen, now: Instant) {
         let first = self.heard.is_none();
         self.heard = Some(now);
-        self.hear_lift(seen.above(), first, now);
+        self.hear_lift(seen, first, now);
         if (1..=RISING_LOOKS).contains(&self.rising) {
             return;
         }
@@ -336,10 +368,11 @@ pub fn watching(now: Instant) -> bool {
     motion.heard.is_some_and(|at| now.saturating_duration_since(at) < UNHEARD)
 }
 
-/// What a look found: one byte a texel, `width` x `height`, not 0 where the game drew; read every
-/// `stride`th texel both ways. Its lowest `home` texels are the gauge's own place, and the output is
+/// What a look found: one byte a texel, `width` x `height`, [`DRAWN`] where the game drew, [`FAINT`]
+/// where it drew only a little; read every `stride`th texel both ways, and `shades` how light each
+/// row read is as shown. Its lowest `home` texels are the gauge's own place, and the output is
 /// `tall` texels high.
-fn seen_mask(mask: &[u8], [width, height]: [u32; 2], stride: usize, [home, tall]: [u32; 2]) -> Seen {
+fn seen_mask(mask: &[u8], [width, height]: [u32; 2], stride: usize, [home, tall]: [u32; 2], shades: &[f32]) -> Seen {
     let w = width as usize;
     let across = w.div_ceil(stride);
     let third = (w / 3).div_ceil(stride);
@@ -349,11 +382,27 @@ fn seen_mask(mask: &[u8], [width, height]: [u32; 2], stride: usize, [home, tall]
         .chunks_exact(w.max(1))
         .take(height as usize)
         .step_by(stride)
-        .map(|row| {
-            let mut r = Row { shows: 0, left: 0, plate: false, card: false };
+        .enumerate()
+        .map(|(n, row)| {
+            let mut r = Row { shows: 0, left: 0, marks: 0, plate: false, card: false, shade: shades.get(n).copied().unwrap_or(0.0) };
+            // A plate is drawn solid; a card may be see-through, and as dark as what is behind it in
+            // places (2026-12-21: a call's card is 28 % of the picture behind it, blurred, and 72 %
+            // of a grey): it is told by what is drawn on it at least faintly.
+            // Told so only from the piece's left edge on (a call's card and the idle camera's bar come
+            // from further left), so that a race's time, its digits' shadows between them, stays none.
             let (mut run, mut longest, mut at_left) = (0usize, 0usize, false);
+            let (mut faint, mut from_edge) = (0usize, 0usize);
             for (i, &m) in row.iter().step_by(stride).enumerate() {
                 if m == 0 {
+                    (run, faint) = (0, 0);
+                    continue;
+                }
+                faint += 1;
+                if faint == i + 1 {
+                    from_edge = faint;
+                }
+                r.marks += 1;
+                if m < DRAWN {
                     run = 0;
                     continue;
                 }
@@ -364,7 +413,7 @@ fn seen_mask(mask: &[u8], [width, height]: [u32; 2], stride: usize, [home, tall]
                 at_left |= i < across / 10;
             }
             r.plate = longest >= wide && !at_left;
-            r.card = at_left && longest as f32 >= CARD_WIDE * across as f32;
+            r.card = (at_left && longest as f32 >= CARD_WIDE * across as f32) || from_edge as f32 >= CARD_WIDE * across as f32;
             r
         })
         .collect();
@@ -405,6 +454,35 @@ fn half(h: u16) -> f32 {
 /// A texel counts as drawn on by the game when its colour moved this far (of 1): what was an alpha
 /// of 64 of 255 on the plane is about this much on the glass by day.
 const MOVED: f32 = 0.125;
+/// And as drawn on a little from this far on (the two copies are of one picture: nothing else
+/// moves a texel at all).
+const MOVED_FAINT: f32 = 0.03;
+/// What a look's mask holds for a texel: drawn on, a little, or not.
+const DRAWN: u8 = 2;
+const FAINT: u8 = 1;
+
+/// A texel's mark in a look's mask, by how far its colour moved.
+fn mark(moved: f32) -> u8 {
+    if moved >= MOVED {
+        DRAWN
+    } else if moved >= MOVED_FAINT {
+        FAINT
+    } else {
+        0
+    }
+}
+
+/// How light a texel is, 0 to 1, as shown (as [`apart`] reads it).
+fn light(format: DXGI_FORMAT, p: &[u8]) -> f32 {
+    match format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let x = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            (0..3).map(|i| (x >> (10 * i)) & 1023).sum::<u32>() as f32 / (3.0 * 1023.0)
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT => (0..3).map(|i| half(u16::from_le_bytes([p[2 * i], p[2 * i + 1]])).max(0.0).sqrt().min(1.0)).sum::<f32>() / 3.0,
+        _ => (0..3).map(|i| u32::from(p[i])).sum::<u32>() as f32 / (3.0 * 255.0),
+    }
+}
 
 fn texel_bytes(format: DXGI_FORMAT) -> usize {
     if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 }
@@ -588,22 +666,28 @@ pub(super) fn answer() {
     let (a, b) = unsafe { (std::slice::from_raw_parts(pa as *const u8, size), std::slice::from_raw_parts(pb as *const u8, size)) };
     let [_, _, w, h] = l.rect;
     let tb = texel_bytes(l.format);
+    // Only the texels read are looked at (every `stride`th both ways), on the thread that presents;
+    // and how light each row read is as shown, the game's interface on it.
+    let stride = stride_for(l.tall);
     let mut mask = vec![0u8; w as usize * h as usize];
-    for row in 0..h as usize {
+    let mut shades = Vec::with_capacity((h as usize).div_ceil(stride));
+    for row in (0..h as usize).step_by(stride) {
         let (ra, rb) = (&a[row * l.pitch as usize..], &b[row * l.pitch as usize..]);
-        for col in 0..w as usize {
+        let (mut sum, mut n) = (0.0, 0);
+        for col in (0..w as usize).step_by(stride) {
             let at = col * tb;
-            if apart(l.format, &ra[at..at + tb], &rb[at..at + tb]) >= MOVED {
-                mask[row * w as usize + col] = 1;
-            }
+            mask[row * w as usize + col] = mark(apart(l.format, &ra[at..at + tb], &rb[at..at + tb]));
+            sum += light(l.format, &rb[at..at + tb]);
+            n += 1;
         }
+        shades.push(sum / n.max(1) as f32);
     }
     // SAFETY: as mapped above; nothing written.
     unsafe {
         l.a.Unmap(0, Some(&D3D12_RANGE::default()));
         l.b.Unmap(0, Some(&D3D12_RANGE::default()));
     }
-    let seen = seen_mask(&mask, [w, h], stride_for(l.tall), [l.home, l.tall]);
+    let seen = seen_mask(&mask, [w, h], stride, [l.home, l.tall], &shades);
     l.answered += 1;
     l.found += seen.over(0.0).0;
     if now.saturating_duration_since(l.said) >= Duration::from_secs(20) {
@@ -623,13 +707,20 @@ mod tests {
     fn seen(bytes: &[u8], [width, height]: [u32; 2], pitch: usize, format: DXGI_FORMAT, [home, tall]: [u32; 2]) -> Seen {
         let ten_bit = format == DXGI_FORMAT_R10G10B10A2_UNORM;
         let mut mask = vec![0u8; width as usize * height as usize];
+        // What is drawn as light as its alpha, over a black picture.
+        let mut shades = Vec::new();
         for (r, row) in bytes.chunks_exact(pitch).take(height as usize).enumerate() {
+            let mut sum = 0.0;
             for (c, texel) in row[..width as usize * 4].chunks_exact(4).enumerate() {
                 let alpha = if ten_bit { u32::from(texel[3] >> 6) * 85 } else { u32::from(texel[3]) };
-                mask[r * width as usize + c] = u8::from(alpha >= SEEN_ALPHA);
+                mask[r * width as usize + c] = if alpha >= SEEN_ALPHA { DRAWN } else { 0 };
+                sum += alpha as f32 / 255.0;
+            }
+            if r % STRIDE == 0 {
+                shades.push(sum / width.max(1) as f32);
             }
         }
-        seen_mask(&mask, [width, height], STRIDE, [home, tall])
+        seen_mask(&mask, [width, height], STRIDE, [home, tall], &shades)
     }
 
     /// The piece of a `plane` wide and high in texels that lies over `[x, y, w, h]` of an output
@@ -661,10 +752,10 @@ mod tests {
         for row in 0..h as usize {
             for col in 0..w as usize {
                 let at = row * pitch + col * tb;
-                mask[row * w as usize + col] = u8::from(apart(DXGI_FORMAT_R8G8B8A8_UNORM, &a[at..at + 4], &b[at..at + 4]) >= MOVED);
+                mask[row * w as usize + col] = mark(apart(DXGI_FORMAT_R8G8B8A8_UNORM, &a[at..at + 4], &b[at..at + 4]));
             }
         }
-        let seen = seen_mask(&mask, [w, h], stride_for(1440), [340, 1440]);
+        let seen = seen_mask(&mask, [w, h], stride_for(1440), [340, 1440], &[]);
         assert_eq!(stride_for(1440), 2);
         assert_eq!(stride_for(2160), 3);
         let (texels, _) = seen.over(0.0);
@@ -922,4 +1013,95 @@ mod tests {
         assert_eq!(run(&mut m, &mut now, 60, &race).lift, race.above(), "no way to go: it was hidden");
         assert_eq!(run(&mut m, &mut now, 900, &race).fade, WHOLE);
     }
+
+    /// The corner at 1440p as the copies read it (300 x 640, the gauge's 340 lines at the bottom):
+    /// `marks` rows of it (from, to) marked so across all of it, and each row as light as `shade`
+    /// says.
+    fn rows_of(marks: &[(usize, usize, u8)], shade: impl Fn(usize) -> f32) -> Seen {
+        let (w, h) = (300usize, 640usize);
+        let mut mask = vec![0u8; w * h];
+        for &(from, to, m) in marks {
+            mask[from * w..to * w].fill(m);
+        }
+        let shades: Vec<f32> = (0..h).step_by(2).map(shade).collect();
+        seen_mask(&mask, [w as u32, h as u32], stride_for(1440), [340, 1440], &shades)
+    }
+
+    #[test]
+    fn a_see_through_card_is_told_by_what_is_drawn_on_it_faintly() {
+        // A call's card at 1297 to 1400 (rows 534 to 637 of the corner), as measured 2026-12-21:
+        // its upper part over the light pavement drawn, its lower part over the shade only faintly.
+        let card = rows_of(&[(534, 580, DRAWN), (580, 637, FAINT)], |_| 0.4);
+        let at = bottom(card.above());
+        assert!((1277.0..=1285.0).contains(&at), "just above the card (1293): {at}");
+        // As grey as the road behind it all over: still a card.
+        let grey = rows_of(&[(534, 637, FAINT)], |_| 0.4);
+        assert!((grey.above() - card.above()).abs() <= SAME_LIFT, "{} {}", grey.above(), card.above());
+        // Drawn only faintly is no reason to fade.
+        assert_eq!(grey.over(0.0).0, 0);
+        // A faint line from the left with its gaps is no card.
+        let mut mask = vec![0u8; 300 * 640];
+        for row in 600..630 {
+            for col in (0..300).filter(|c| c % 40 < 30) {
+                mask[row * 300 + col] = FAINT;
+            }
+        }
+        assert_eq!(seen_mask(&mask, [300, 640], 2, [340, 1440], &[]).above(), 0.0);
+    }
+
+    #[test]
+    fn a_race_stays_a_race_with_its_digits_shadows_faintly_between_them() {
+        // The race of `race_with`, on the corner (300 x 640 from 2217, 763), and the time's row
+        // faintly drawn on from its first digit to its last.
+        let (w, h) = (300usize, 640usize);
+        let mut mask = vec![0u8; w * h];
+        let mut put = |[l, t, r, b]: [usize; 4], m: u8| {
+            for row in t..b {
+                mask[row * w + l..row * w + r.min(w)].fill(m);
+            }
+        };
+        put([26, 575, 284, 632], FAINT);
+        for [l, t, r, b] in [[97, 395, 157, 433], [187, 386, 300, 440], [97, 462, 300, 548]] {
+            put([l, t, r, b], DRAWN);
+        }
+        for i in 0..9 {
+            put([26 + 29 * i, 575, 51 + 29 * i, 632], DRAWN);
+        }
+        let seen = seen_mask(&mask, [w as u32, h as u32], 2, [340, 1440], &[]);
+        let race = race_with(&[]);
+        assert!(race.above() > 0.1);
+        assert!((seen.above() - race.above()).abs() <= SAME_LIFT, "{} {}", seen.above(), race.above());
+    }
+
+    #[test]
+    fn it_stays_above_what_it_no_longer_sees_until_the_picture_there_changes() {
+        // The idle camera's black bars, over a picture black there too: the bar is seen while the
+        // gauge is under it, and not once the gauge stands above it.
+        let scene = |_| 0.5;
+        let barred = |r: usize| if r >= 597 { 0.0 } else { 0.5 };
+        let (mut m, mut now) = (Motion::new(), Instant::now());
+        m.step(now);
+        assert_eq!(run(&mut m, &mut now, 900, &rows_of(&[], scene)), Way::default());
+        let over_gauge = rows_of(&[(597, 640, DRAWN)], barred);
+        let way = run(&mut m, &mut now, 1500, &over_gauge);
+        assert!((way.lift - over_gauge.above()).abs() <= SAME_LIFT && way.lift > 0.03, "{way:?}");
+        let unseen = rows_of(&[], barred);
+        let way = run(&mut m, &mut now, 10_000, &unseen);
+        assert!((way.lift - over_gauge.above()).abs() <= SAME_LIFT, "it stays up while the bar may be there: {way:?}");
+        assert_eq!((way.fade, way.all), (WHOLE, 0.0));
+        // The bars go, and the picture shows there: down.
+        assert_eq!(run(&mut m, &mut now, 3500, &rows_of(&[], scene)), Way::default());
+    }
+
+    #[test]
+    fn it_goes_down_when_a_card_goes_even_where_it_is_not_seen() {
+        // A call's card seen whole, then gone over a lighter picture: the rows it lay in are lighter.
+        let card = rows_of(&[(534, 637, DRAWN)], |r| if r >= 534 { 0.35 } else { 0.6 });
+        let (mut m, mut now) = (Motion::new(), Instant::now());
+        m.step(now);
+        run(&mut m, &mut now, 900, &rows_of(&[], |_| 0.6));
+        assert!(run(&mut m, &mut now, 1500, &card).lift > 0.07);
+        assert_eq!(run(&mut m, &mut now, 3500, &rows_of(&[], |_| 0.6)), Way::default());
+    }
 }
+
