@@ -81,7 +81,7 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 ## Before you start
 
-- **vodka** with the game's **build 1.0.2.1**. DriveHUD is tested with vodka v0.8.1, as plain vodka maps the game and with the game at its own base address. Forks of vodka that load mods from the same `mods` folder should work too, but are not tested.
+- **vodka** with the game's **build 1.0.2.1**. DriveHUD is tested with vodka v0.8.1 (as plain vodka maps the game, and with the game at its own base address) and v0.9.0-rc.4, and with **larp-more-better** v0.8.1. Other forks that load mods from a `mods` folder should work too, but are not tested.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository or the download: DriveHUD reads the game in memory while it runs. If the game is another build, DriveHUD stays out and says so in `mods\DriveHUD.log`.
 - **Other mods**: DriveHUD works beside the other mods in the `mods` folder. It is tested together with ViceHook and its plugins.
@@ -93,7 +93,7 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 3. Double-click **`install.cmd`**. It finds your vodka folder, or asks for it, and puts `drivehud.dll` in its `mods` folder. `vodka.exe` is not changed.
 4. Start vodka as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
 
-**By hand**: copy `files\drivehud.dll` into the `mods` folder beside your `vodka.exe` (make the folder if it is not there). That is all.
+**By hand**: copy `files\drivehud.dll` into the `mods` folder beside your `vodka.exe` (make the folder if it is not there). That is all. In **larp-more-better** that is `bin\mods` in its folder (`install.cmd` looks for vodka only).
 
 **To turn it off**, use the vodka launcher's **Mods** tab. **To remove it**, double-click **`uninstall.cmd`**, or delete `drivehud.dll`, the `drivehud` folder and `DriveHUD.log` from the `mods` folder.
 

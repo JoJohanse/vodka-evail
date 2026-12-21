@@ -237,21 +237,22 @@ unsafe fn patch_import(base: usize, dll: &str, function: &str, detour: usize, ke
     }
 }
 
-/// Puts DriveHUD's functions in vodka.exe's import slots. Once.
+/// Puts DriveHUD's functions in the port's executable's import slots. Once.
 pub fn start() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
         // SAFETY: our own process's executable.
         let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        let name = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "the port".into());
         let put = |dll: &str, f: &str, detour: usize, keep: &AtomicUsize| {
             // SAFETY: the executable is mapped; the detour has the function's signature.
             match unsafe { patch_import(exe, dll, f, detour, keep) } {
                 Some(_) => {
-                    crate::log!("input: {f} of vodka.exe goes through DriveHUD");
+                    crate::log!("input: {f} of {name} goes through DriveHUD");
                     true
                 }
                 None => {
-                    crate::log!("input: vodka.exe does not import {f} from {dll}");
+                    crate::log!("input: {name} does not import {f} from {dll}");
                     false
                 }
             }

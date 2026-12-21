@@ -122,7 +122,7 @@ fn steps() -> Result<Attached, String> {
     crate::log!("game: {} checked in memory: {} code sites and {} vtable slots as expected", SUPPORTED.name, checked.sites, checked.vtables);
     if seen.any() {
         crate::log!(
-            "game: rewritten there by vodka's loader or other mods, as they do: {} TLS reads, {} calls aimed elsewhere, {} hooks, {} addresses moved with the image, {} vtable slots hooked",
+            "game: rewritten there by the port's loader or other mods, as they do: {} TLS reads, {} calls aimed elsewhere, {} hooks, {} addresses moved with the image, {} vtable slots hooked",
             seen.tls,
             seen.calls,
             seen.hooks,

@@ -422,7 +422,7 @@ fn attach(chain: &IDXGISwapChain3, at: usize, buffers: u32) -> Option<Chain> {
     let backs: Vec<ID3D12Resource> = (0..buffers).filter_map(|i| unsafe { chain.GetBuffer::<ID3D12Resource>(i) }.ok()).collect();
     set_backs(&backs);
     hook_copy(&device);
-    crate::log!("screen: drawing on vodka's swap chain ({buffers} buffers)");
+    crate::log!("screen: drawing on the port's swap chain ({buffers} buffers)");
     Some(Chain { at, gpu, lists, buffers, backs, size: [0; 2], format: DXGI_FORMAT_UNKNOWN })
 }
 
@@ -619,7 +619,7 @@ unsafe extern "system" fn copy_resource(list: *mut c_void, dst: *mut c_void, src
         UNDER.store(d, Ordering::Release);
     } else {
         if PROXY_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
-            crate::log!("screen: the gauge goes under the game's interface on vodka's own buffer (Streamline's frame generation)");
+            crate::log!("screen: the gauge goes under the game's interface on the port's own buffer (Streamline's frame generation)");
         }
         PROXY_AT.store(now_ms(), Ordering::Release);
     }
