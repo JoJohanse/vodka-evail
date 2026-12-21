@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
-use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDeviceAndSwapChain};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDeviceAndSwapChain, ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -92,57 +92,164 @@ pub fn start() -> Result<(), String> {
     DONE.get_or_init(start_once).clone()
 }
 
-fn start_once() -> Result<(), String> {
-    // SAFETY: a window class and a window of our own, a WARP device and swap chain made and let go
-    // at once; their functions' addresses are read before that.
-    let (addresses, in_dxgi) = unsafe {
-        let class = w!("DriveHUDProbe");
-        let wc = WNDCLASSW { lpfnWndProc: Some(probe_window), lpszClassName: class, ..Default::default() };
-        RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP, 0, 0, 8, 8, None, None, None, None).map_err(|e| format!("no probe window ({e})"))?;
-        let desc = DXGI_SWAP_CHAIN_DESC {
-            BufferDesc: DXGI_MODE_DESC { Width: 8, Height: 8, Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..Default::default() },
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            OutputWindow: hwnd,
-            Windowed: true.into(),
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            ..Default::default()
-        };
-        let mut chain: Option<IDXGISwapChain> = None;
-        let made = D3D11CreateDeviceAndSwapChain(
+/// How Direct3D 11 is asked for the probe's device and swap chain (another way in the tests).
+type Make = fn(D3D_DRIVER_TYPE, &DXGI_SWAP_CHAIN_DESC, &mut Option<IDXGISwapChain>, &mut Option<ID3D11Device>) -> windows::core::Result<()>;
+
+fn make_d3d11(driver: D3D_DRIVER_TYPE, desc: &DXGI_SWAP_CHAIN_DESC, chain: &mut Option<IDXGISwapChain>, device: &mut Option<ID3D11Device>) -> windows::core::Result<()> {
+    let mut context: Option<ID3D11DeviceContext> = None;
+    // SAFETY: our own description and out pointers. The device and its context are asked for too:
+    // a layer over Direct3D 11 (ReShade, for one) takes a call without them for a question about
+    // feature levels and makes no swap chain at all.
+    unsafe {
+        D3D11CreateDeviceAndSwapChain(
             None,
-            D3D_DRIVER_TYPE_WARP,
+            driver,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_FLAG(0),
             None,
             D3D11_SDK_VERSION,
-            Some(&desc),
-            Some(&mut chain),
+            Some(desc),
+            Some(chain),
+            Some(device),
             None,
-            None,
-            None,
-        );
-        let result = match (made, chain) {
-            (Ok(()), Some(chain)) => {
-                let raw = chain.as_raw();
-                // The factory's two ways of making a swap chain, found on the one that made ours.
-                let factory = chain.GetParent::<IDXGIFactory2>().map_err(|e| format!("no factory ({e})"))?;
-                let f = factory.as_raw();
-                let a = [slot(raw, 8), slot(raw, 22), slot(raw, 13), slot(raw, 39), slot(raw, 38), slot(f, 15), slot(f, 10)];
-                drop(factory);
-                drop(chain);
-                Ok(a)
-            }
-            (Err(e), _) => Err(format!("no probe swap chain ({e})")),
-            _ => Err("no probe swap chain".to_owned()),
-        };
-        let _ = DestroyWindow(hwnd);
-        let a = result?;
-        let dxgi = GetModuleHandleW(w!("dxgi.dll")).ok();
-        (a, a.map(|at| dxgi.is_some() && module_of(at) == dxgi))
+            Some(&mut context),
+        )
+    }
+}
+
+/// The probe's swap chain, in its window: made on WARP or, failing that, on the card; if what was
+/// asked made the device but gave no swap chain, made on the device's own factory.
+fn probe_chain(make: Make, hwnd: HWND) -> Result<(IDXGISwapChain, ID3D11Device), String> {
+    let desc = DXGI_SWAP_CHAIN_DESC {
+        BufferDesc: DXGI_MODE_DESC { Width: 8, Height: 8, Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..Default::default() },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        OutputWindow: hwnd,
+        Windowed: true.into(),
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        ..Default::default()
     };
+    let mut why = Vec::new();
+    for (driver, name) in [(D3D_DRIVER_TYPE_WARP, "WARP"), (D3D_DRIVER_TYPE_HARDWARE, "card")] {
+        let (mut chain, mut device) = (None, None);
+        match make(driver, &desc, &mut chain, &mut device) {
+            Err(e) => why.push(format!("{name}: {e}")),
+            Ok(()) => match (chain, device) {
+                (Some(chain), Some(device)) => return Ok((chain, device)),
+                (None, Some(device)) => match chain_on(&device, &desc) {
+                    Ok(chain) => return Ok((chain, device)),
+                    Err(e) => why.push(format!("{name}: a device but no swap chain, none made on its factory ({e})")),
+                },
+                _ => why.push(format!("{name}: no device and no swap chain")),
+            },
+        }
+    }
+    Err(why.join("; "))
+}
+
+/// A swap chain made on the device's own factory.
+fn chain_on(device: &ID3D11Device, desc: &DXGI_SWAP_CHAIN_DESC) -> windows::core::Result<IDXGISwapChain> {
+    // SAFETY: plain queries on a live device; the description is ours.
+    unsafe {
+        let factory = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent::<IDXGIFactory>()?;
+        let mut chain = None;
+        factory.CreateSwapChain(device, desc, &mut chain).ok()?;
+        chain.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    }
+}
+
+/// The swap chain functions (`Present`, `Present1`, `ResizeBuffers`, `ResizeBuffers1`,
+/// `SetColorSpace1`) and the factory's two ways of making one (`CreateSwapChainForHwnd`,
+/// `CreateSwapChain`), read on a probe swap chain that is let go at once.
+fn probe(make: Make) -> Result<[usize; 7], String> {
+    // SAFETY: a window class and a window of our own, a device and swap chain made and let go at
+    // once; their functions' addresses are read before that.
+    unsafe {
+        let class = w!("DriveHUDProbe");
+        let wc = WNDCLASSW { lpfnWndProc: Some(probe_window), lpszClassName: class, ..Default::default() };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP, 0, 0, 8, 8, None, None, None, None).map_err(|e| format!("no probe window ({e})"))?;
+        let result = probe_chain(make, hwnd).map_err(|e| format!("no probe swap chain ({e})")).and_then(|(chain, device)| {
+            let raw = chain.as_raw();
+            // The factory's two ways of making a swap chain, found on the one that made ours.
+            let factory = chain.GetParent::<IDXGIFactory2>().map_err(|e| format!("no factory ({e})"))?;
+            let f = factory.as_raw();
+            let a = [slot(raw, 8), slot(raw, 22), slot(raw, 13), slot(raw, 39), slot(raw, 38), slot(f, 15), slot(f, 10)];
+            drop(factory);
+            drop(chain);
+            drop(device);
+            Ok(a)
+        });
+        let _ = DestroyWindow(hwnd);
+        result
+    }
+}
+
+/// The graphics layers between the program and the card that are not Windows' own (a dxgi.dll in
+/// the game's folder, an overlay), for the log.
+fn layers() -> Vec<String> {
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let system = std::env::var("SystemRoot").map(|r| format!("{}\\system32\\", r.trim_end_matches('\\')).to_ascii_lowercase()).unwrap_or_default();
+    let mut found = Vec::new();
+    for (name, own) in [
+        (w!("dxgi.dll"), true),
+        (w!("d3d11.dll"), true),
+        (w!("d3d12.dll"), true),
+        (w!("dinput8.dll"), true),
+        (w!("winmm.dll"), true),
+        (w!("version.dll"), true),
+        (w!("ReShade64.dll"), false),
+        (w!("SpecialK64.dll"), false),
+        (w!("RTSSHooks64.dll"), false),
+        (w!("GameOverlayRenderer64.dll"), false),
+        (w!("DiscordHook64.dll"), false),
+        (w!("graphics-hook64.dll"), false),
+    ] {
+        // SAFETY: plain queries; the module's count is not changed.
+        let Ok(m) = (unsafe { GetModuleHandleW(name) }) else { continue };
+        let mut path = [0u16; 520];
+        // SAFETY: our buffer.
+        let len = unsafe { GetModuleFileNameW(Some(m), &mut path) } as usize;
+        let path = String::from_utf16_lossy(&path[..len]);
+        // Windows' own copy of a system DLL is no layer.
+        if own && !system.is_empty() && path.to_ascii_lowercase().starts_with(&system) {
+            continue;
+        }
+        found.push(path);
+    }
+    found
+}
+
+fn start_once() -> Result<(), String> {
+    let layers = layers();
+    if !layers.is_empty() {
+        crate::log!("screen: graphics layers loaded: {}", layers.join(", "));
+    }
+    // Something not ready yet (a layer still starting) is given a few more seconds.
+    let mut tries = 0;
+    let addresses = loop {
+        match probe(make_d3d11) {
+            Ok(a) => break a,
+            Err(e) if tries < 5 => {
+                if tries == 0 {
+                    crate::log!("screen: {e}; trying again");
+                }
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            Err(e) => {
+                let layers = self::layers();
+                if !layers.is_empty() {
+                    crate::log!("screen: graphics layers loaded now: {}", layers.join(", "));
+                }
+                return Err(e);
+            }
+        }
+    };
+    // SAFETY: a plain query.
+    let dxgi = unsafe { GetModuleHandleW(w!("dxgi.dll")) }.ok();
+    let in_dxgi = addresses.map(|at| dxgi.is_some() && module_of(at) == dxgi);
     let names = ["Present", "Present1", "ResizeBuffers", "ResizeBuffers1", "SetColorSpace1", "CreateSwapChainForHwnd", "CreateSwapChain"];
     let detours: [*mut c_void; 7] = [
         present as *mut c_void,
@@ -666,3 +773,128 @@ unsafe extern "system" fn resource_barrier(list: *mut c_void, n: u32, barriers: 
 
 #[allow(dead_code)]
 fn _types(_: BOOL, _: WINDOW_EX_STYLE) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_FAIL, S_FALSE};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::s;
+
+    type CreateRaw = unsafe extern "system" fn(
+        *mut c_void,
+        i32,
+        *mut c_void,
+        u32,
+        *const c_void,
+        u32,
+        u32,
+        *const c_void,
+        *mut *mut c_void,
+        *mut *mut c_void,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    /// What ReShade's hook on `D3D11CreateDeviceAndSwapChain` does: the runtime is asked for the
+    /// device only, and a call that asks for no device is taken as a question about feature levels:
+    /// S_FALSE, no swap chain.
+    unsafe extern "system" fn like_reshade(
+        adapter: *mut c_void,
+        driver: i32,
+        software: *mut c_void,
+        flags: u32,
+        levels: *const c_void,
+        count: u32,
+        sdk: u32,
+        desc: *const c_void,
+        chain: *mut *mut c_void,
+        device: *mut *mut c_void,
+        level: *mut c_void,
+        context: *mut *mut c_void,
+    ) -> HRESULT {
+        // SAFETY: the original, with what it was given.
+        let original = unsafe { std::mem::transmute::<usize, CreateRaw>(ORIGINAL.load(Ordering::Acquire)) };
+        if device.is_null() {
+            let _ = unsafe { original(adapter, driver, software, flags, levels, count, sdk, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), level, std::ptr::null_mut()) };
+            return S_FALSE;
+        }
+        unsafe { original(adapter, driver, software, flags, levels, count, sdk, desc, chain, device, level, context) }
+    }
+
+    #[test]
+    fn found_on_warp() {
+        let a = probe(make_d3d11).expect("a probe swap chain");
+        let dxgi = unsafe { GetModuleHandleW(w!("dxgi.dll")) }.ok();
+        assert!(dxgi.is_some());
+        assert_eq!(module_of(a[0]), dxgi, "Present is dxgi's own");
+    }
+
+    /// The issue's case: with ReShade's hook on Direct3D 11, a probe that asked for no device got
+    /// no swap chain ("no probe swap chain"); asking for the device gets one.
+    #[test]
+    fn found_under_a_layer_like_reshade() {
+        // SAFETY: d3d11.dll's own export, hooked for this test process with the same signature.
+        unsafe {
+            let d3d11 = LoadLibraryW(w!("d3d11.dll")).expect("d3d11.dll");
+            let export = GetProcAddress(d3d11, s!("D3D11CreateDeviceAndSwapChain")).expect("the export");
+            crate::hooks::hook(export as *mut c_void, like_reshade as *mut c_void, &ORIGINAL).expect("hooked");
+            // The old way, no device asked for: nothing.
+            let mut chain: Option<IDXGISwapChain> = None;
+            let desc = DXGI_SWAP_CHAIN_DESC {
+                BufferDesc: DXGI_MODE_DESC { Width: 8, Height: 8, Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..Default::default() },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                ..Default::default()
+            };
+            let old = D3D11CreateDeviceAndSwapChain(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), None, D3D11_SDK_VERSION, Some(&desc), Some(&mut chain), None, None, None);
+            assert!(old.is_ok() && chain.is_none(), "the layer gives no swap chain without a device");
+        }
+        let a = probe(make_d3d11).expect("a probe swap chain under the layer");
+        assert!(a.iter().all(|&at| at != 0));
+    }
+
+    fn device_only(driver: D3D_DRIVER_TYPE, desc: &DXGI_SWAP_CHAIN_DESC, _: &mut Option<IDXGISwapChain>, device: &mut Option<ID3D11Device>) -> windows::core::Result<()> {
+        let _ = desc;
+        // SAFETY: our own out pointer.
+        unsafe { D3D11CreateDeviceAndSwapChain(None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), None, D3D11_SDK_VERSION, None, None, Some(device), None, None) }
+    }
+
+    fn no_warp(driver: D3D_DRIVER_TYPE, desc: &DXGI_SWAP_CHAIN_DESC, chain: &mut Option<IDXGISwapChain>, device: &mut Option<ID3D11Device>) -> windows::core::Result<()> {
+        if driver == D3D_DRIVER_TYPE_WARP {
+            return Err(E_FAIL.into());
+        }
+        make_d3d11(driver, desc, chain, device)
+    }
+
+    fn nothing(_: D3D_DRIVER_TYPE, _: &DXGI_SWAP_CHAIN_DESC, _: &mut Option<IDXGISwapChain>, _: &mut Option<ID3D11Device>) -> windows::core::Result<()> {
+        Err(E_FAIL.into())
+    }
+
+    /// A layer that makes the device and no swap chain: one is made on the device's factory.
+    #[test]
+    fn made_on_the_factory() {
+        assert!(probe(device_only).is_ok());
+    }
+
+    /// No WARP (a Windows without it): the card.
+    #[test]
+    fn on_the_card_without_warp() {
+        assert!(probe(no_warp).is_ok());
+    }
+
+    #[test]
+    fn says_why() {
+        let e = probe(nothing).unwrap_err();
+        assert!(e.starts_with("no probe swap chain (WARP: ") && e.contains("; card: "), "{e}");
+    }
+
+    #[test]
+    fn layers_listed_without_windows_own() {
+        // The test runs without layers: Windows' own DLLs are not named.
+        let _ = probe(make_d3d11);
+        assert!(layers().iter().all(|p| !p.to_ascii_lowercase().ends_with("\\dxgi.dll")), "{:?}", layers());
+    }
+}

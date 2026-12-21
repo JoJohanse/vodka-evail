@@ -27,11 +27,11 @@ The DriveHUD version written into the download's name and text.
 .\build.ps1
 
 .EXAMPLE
-.\build.ps1 -Release -Version v2.0.0
+.\build.ps1 -Release -Version v2.0.1
 #>
 param(
     [switch]$Release,
-    [string]$Version = 'v2.0.0'
+    [string]$Version = 'v2.0.1'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
