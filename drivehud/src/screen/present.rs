@@ -14,13 +14,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDeviceAndSwapChain, ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetModuleHandleW};
+use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -39,6 +39,13 @@ static PRESENT1: AtomicUsize = AtomicUsize::new(0);
 static RESIZE: AtomicUsize = AtomicUsize::new(0);
 static RESIZE1: AtomicUsize = AtomicUsize::new(0);
 static COLOR_SPACE: AtomicUsize = AtomicUsize::new(0);
+
+/// Where DXGI's functions were when the inline hooks went on them (Present, Present1,
+/// ResizeBuffers, ResizeBuffers1, SetColorSpace1): a swap chain whose table has those is caught
+/// by the inline hooks.
+static INLINE: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+/// Top-level presents that came into our present detours (DXGI's own functions or a swap chain's table): a nested call from one into the other is not counted.
+static CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// The swap chains' colour spaces as set (the last one; vodka has one swap chain at a time).
 static SPACE: Mutex<Option<(usize, i32)>> = Mutex::new(None);
@@ -81,6 +88,11 @@ pub fn pq() -> bool {
 /// How many presents were drawn on and missed.
 pub fn counts() -> (usize, usize) {
     (DRAWN.load(Ordering::Relaxed), MISSED.load(Ordering::Relaxed))
+}
+
+/// How many calls came into our present detours.
+pub fn calls() -> usize {
+    CALLS.load(Ordering::Relaxed)
 }
 
 unsafe extern "system" fn probe_window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -269,6 +281,9 @@ fn start_once() -> Result<(), String> {
     // SAFETY: a plain query.
     let dxgi = unsafe { GetModuleHandleW(w!("dxgi.dll")) }.ok();
     let in_dxgi = addresses.map(|at| dxgi.is_some() && module_of(at) == dxgi);
+    for i in 0..5 {
+        INLINE[i].store(addresses[i], Ordering::Release);
+    }
     let names = ["Present", "Present1", "ResizeBuffers", "ResizeBuffers1", "SetColorSpace1", "CreateSwapChainForHwnd", "CreateSwapChain"];
     let detours: [*mut c_void; 7] = [
         present as *mut c_void,
@@ -292,12 +307,277 @@ fn start_once() -> Result<(), String> {
     Ok(())
 }
 
+// ---- The swap chain's own table ---------------------------------------------------------------
+
+/// A swap chain whose table was copied, with ours put in place of its Present, Present1 and
+/// resizes: a layer between the game and DXGI (Streamline's frame generation) copied DXGI's table
+/// and put its own functions in those entries, so DXGI's own are never called and the inline hooks
+/// on them are never reached.
+struct Proxied {
+    /// The swap chain (its address; no reference is held).
+    object: usize,
+    /// The table now in it: the copy, with ours in those entries.
+    table: usize,
+    /// The table copied (kept alive: the original functions are read from it at each call).
+    original: usize,
+}
+
+static PROXIED: Mutex<Vec<Proxied>> = Mutex::new(Vec::new());
+/// The most entries of a swap chain's table copied (IDXGISwapChain4 has 39).
+const TABLE_MAX: usize = 64;
+
+/// The file name of the module an address lies in (for the log).
+fn module_name(at: usize) -> String {
+    let Some(m) = module_of(at) else { return "an unknown module".into() };
+    let mut path = [0u16; 520];
+    // SAFETY: our buffer.
+    let len = unsafe { GetModuleFileNameW(Some(m), &mut path) } as usize;
+    let path = String::from_utf16_lossy(&path[..len]);
+    path.rsplit('\\').next().unwrap_or(&path).into()
+}
+
+/// How many bytes can be read from `at` on (0: not committed, or not to be read).
+fn readable(at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    if at == 0 {
+        return 0;
+    }
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query about an address; the answer is ours.
+    let known = unsafe { VirtualQuery(at as *const c_void, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+    if known && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 { m.BaseAddress as usize + m.RegionSize - at } else { 0 }
+}
+
+/// Whether the trace lines are on (DRIVEHUD_TRACE=1).
+fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DRIVEHUD_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// Says a trace line once per (object, reason); only when [trace] is on.
+fn said_once(object: usize, reason: &'static str, text: impl FnOnce() -> String) {
+    static SAID: Mutex<Vec<(usize, &'static str)>> = Mutex::new(Vec::new());
+    if !trace() {
+        return;
+    }
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if said.contains(&(object, reason)) || said.len() >= 256 {
+        return;
+    }
+    said.push((object, reason));
+    drop(said);
+    crate::log!("screen: trace: {}", text());
+}
+
+/// Hooks one interface pointer's table: a copy of it, with our Present, Present1, ResizeBuffers
+/// and ResizeBuffers1 in it, and the interface's table pointer to the copy. A table that is ours
+/// already is left as it is. A DXGI table is hooked as well: the present that comes through the
+/// copy is let through the inline hook's depth guard, so the gauge is drawn on once.
+fn hook_one(what: &str, this: *mut c_void) {
+    let object = this as usize;
+    if object < 0x10000 || object % size_of::<usize>() != 0 {
+        said_once(object, "misaligned", || format!("{what} at {object:#x}: not an aligned COM interface; not hooked"));
+        return;
+    }
+    // SAFETY: the caller says this is a live swap chain interface; its first word is its table.
+    let table = unsafe { *(object as *const usize) };
+    if table == 0 {
+        said_once(object, "no-table", || format!("{what} at {object:#x}: its table is null; not hooked"));
+        return;
+    }
+    let bytes = readable(table);
+    let n = (bytes / size_of::<usize>()).min(TABLE_MAX);
+    if n < 40 {
+        let present = if n > 8 { unsafe { *((table as *const usize).add(8)) } } else { 0 };
+        said_once(object, "short-table", || {
+            format!("{what} at {object:#x}: table {table:#x} has {bytes} readable bytes ({n} entries), slot 8 {present:#x} ({}); not hooked", module_name(present))
+        });
+        return;
+    }
+    // SAFETY: at least 40 entries are readable from the table.
+    let (present, present1) = unsafe { (*((table as *const usize).add(8)), *((table as *const usize).add(22))) };
+    if present == table_present as *mut c_void as usize {
+        said_once(object, "ours", || format!("{what} at {object:#x}: table {table:#x} already has our Present; not hooked again"));
+        return;
+    }
+    if present == 0 {
+        said_once(object, "null-present", || format!("{what} at {object:#x}: table {table:#x} slot 8 is null; not hooked"));
+        return;
+    }
+    if PROXIED.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p.object == object && p.table == table) {
+        return;
+    }
+    // SAFETY: the table has at least 40 entries and they are readable; the copy is ours.
+    let mut copy = unsafe { std::slice::from_raw_parts(table as *const usize, n) }.to_vec();
+    copy[8] = table_present as *mut c_void as usize;
+    copy[22] = table_present1 as *mut c_void as usize;
+    copy[13] = table_resize as *mut c_void as usize;
+    copy[39] = table_resize1 as *mut c_void as usize;
+    let ours = Vec::leak(copy).as_mut_ptr() as usize;
+    {
+        let mut known = PROXIED.lock().unwrap_or_else(PoisonError::into_inner);
+        known.retain(|p| p.object != object);
+        known.push(Proxied { object, table: ours, original: table });
+    }
+    // The interface's table pointer: its own memory, made writable for the write, then as it was.
+    let swapped = unsafe {
+        let mut was = 0u32;
+        if windows_sys::Win32::System::Memory::VirtualProtect(object as *const c_void, size_of::<usize>(), windows_sys::Win32::System::Memory::PAGE_READWRITE, &mut was) != 0 {
+            *(object as *mut usize) = ours;
+            let mut back = 0u32;
+            windows_sys::Win32::System::Memory::VirtualProtect(object as *const c_void, size_of::<usize>(), was, &mut back);
+            true
+        } else {
+            false
+        }
+    };
+    if swapped {
+        let inline_present = INLINE[0].load(Ordering::Acquire);
+        crate::log!("screen: hooked table at {ours:#x} ({what}, Present in {})", module_name(present));
+        if inline_present == 0 || present != inline_present {
+            crate::log!("screen: Present is proxied ({}), hooked on the swap chain's vtable", module_name(present));
+        }
+        if trace() {
+            crate::log!(
+                "screen: trace: hooked {what} at {object:#x}: table {table:#x} -> {ours:#x}; slot8 {present:#x} ({}) [inline {inline_present:#x}], slot22 {present1:#x} ({}) [inline {:#x}], readable {bytes} bytes",
+                module_name(present), module_name(present1), INLINE[1].load(Ordering::Acquire)
+            );
+        }
+    } else {
+        PROXIED.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| p.object != object);
+        crate::log!("screen: the swap chain's table could not be written: {what} at {object:#x} not hooked (Present in {})", module_name(present));
+    }
+}
+
+/// Puts our Present, Present1, ResizeBuffers and ResizeBuffers1 on the swap chain's tables: the
+/// interface pointer this is, and each interface version it can be queried for (a layer's proxy,
+/// such as Streamline's, may put each on a table of its own). Does nothing when the table of this
+/// is ours already.
+fn hook_table(this: *mut c_void) {
+    if this.is_null() {
+        return;
+    }
+    let object = this as usize;
+    // SAFETY: the caller says this is a live swap chain interface; its first word is its table.
+    let table = unsafe { *(object as *const usize) };
+    if table != 0 && unsafe { *((table as *const usize).add(8)) } == table_present as *mut c_void as usize {
+        said_once(object, "already", || format!("this={object:#x}: table {table:#x} is ours already"));
+        return;
+    }
+    // The object's interface versions, each with its own table possibly.
+    let mut interfaces: Vec<(&'static str, *mut c_void)> = vec![("the swap chain", this)];
+    // SAFETY: a live COM object; each interface queried is let go at once (the caller holds one).
+    unsafe {
+        if let Some(unknown) = windows::core::IUnknown::from_raw_borrowed(&this) {
+            if let Ok(one) = unknown.cast::<IDXGISwapChain>() {
+                interfaces.push(("IDXGISwapChain", one.as_raw()));
+            }
+            if let Ok(one) = unknown.cast::<IDXGISwapChain1>() {
+                interfaces.push(("IDXGISwapChain1", one.as_raw()));
+            }
+            if let Ok(one) = unknown.cast::<IDXGISwapChain2>() {
+                interfaces.push(("IDXGISwapChain2", one.as_raw()));
+            }
+            if let Ok(one) = unknown.cast::<IDXGISwapChain3>() {
+                interfaces.push(("IDXGISwapChain3", one.as_raw()));
+            }
+            if let Ok(one) = unknown.cast::<IDXGISwapChain4>() {
+                interfaces.push(("IDXGISwapChain4", one.as_raw()));
+            }
+        }
+    }
+    for (what, at) in interfaces {
+        hook_one(what, at);
+    }
+}
+
+/// The function the swap chain `this` had at `slot` before its table was copied (0: not one of
+/// ours).
+fn original_slot(this: *mut c_void, slot: usize) -> usize {
+    let known = PROXIED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(p) = known.iter().find(|p| p.object == this as usize) else { return 0 };
+    if slot >= TABLE_MAX {
+        return 0;
+    }
+    // SAFETY: the copied table is alive (leaked) with at least 40 entries.
+    unsafe { *((p.original as *const usize).add(slot)) }
+}
+
+/// The table's Present and Present1: said the first time each comes in (for the log).
+static TABLE_SAID: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+unsafe extern "system" fn table_present(this: *mut c_void, interval: u32, flags: u32) -> HRESULT {
+    // Held until the original is through: it may call our other detours in its turn.
+    let depth = Depth::enter();
+    if depth.is_some() {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        on_present(this, flags);
+    }
+    let original = original_slot(this, 8);
+    if original == 0 {
+        return E_FAIL;
+    }
+    if !TABLE_SAID[0].swap(true, Ordering::Relaxed) {
+        crate::log!("screen: table_present ran (first time): this={:#x}, original Present={:#x} ({})", this as usize, original, module_name(original));
+    }
+    // SAFETY: the function the swap chain's table had there, with what it was given.
+    unsafe { std::mem::transmute::<usize, PresentFn>(original)(this, interval, flags) }
+}
+
+unsafe extern "system" fn table_present1(this: *mut c_void, interval: u32, flags: u32, params: *const DXGI_PRESENT_PARAMETERS) -> HRESULT {
+    let depth = Depth::enter();
+    if depth.is_some() {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        on_present(this, flags);
+    }
+    let original = original_slot(this, 22);
+    if original == 0 {
+        return E_FAIL;
+    }
+    if !TABLE_SAID[1].swap(true, Ordering::Relaxed) {
+        crate::log!("screen: table_present1 ran (first time): this={:#x}, original Present1={:#x} ({})", this as usize, original, module_name(original));
+    }
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, Present1Fn>(original)(this, interval, flags, params) }
+}
+
+unsafe extern "system" fn table_resize(this: *mut c_void, count: u32, w: u32, h: u32, format: DXGI_FORMAT, flags: u32) -> HRESULT {
+    forget(this);
+    let original = original_slot(this, 13);
+    if original == 0 {
+        return E_FAIL;
+    }
+    // SAFETY: the function the swap chain's table had there, with what it was given.
+    let r = unsafe { std::mem::transmute::<usize, ResizeFn>(original)(this, count, w, h, format, flags) };
+    if r.is_ok() {
+        // After a resize a layer may have put a new table in: checked (and hooked) again.
+        hook_table(this);
+    }
+    r
+}
+
+unsafe extern "system" fn table_resize1(this: *mut c_void, count: u32, w: u32, h: u32, format: DXGI_FORMAT, flags: u32, masks: *const u32, queues: *const *mut c_void) -> HRESULT {
+    forget(this);
+    let original = original_slot(this, 39);
+    if original == 0 {
+        return E_FAIL;
+    }
+    // SAFETY: as above.
+    let r = unsafe { std::mem::transmute::<usize, Resize1Fn>(original)(this, count, w, h, format, flags, masks, queues) };
+    if r.is_ok() {
+        hook_table(this);
+    }
+    r
+}
+
 // ---- The detours -------------------------------------------------------------------------------
 
 unsafe extern "system" fn present(this: *mut c_void, interval: u32, flags: u32) -> HRESULT {
+    hook_table(this);
     // Held until the original is through: it may call `Present1` in its turn.
     let depth = Depth::enter();
     if depth.is_some() {
+        CALLS.fetch_add(1, Ordering::Relaxed);
         on_present(this, flags);
     }
     // SAFETY: the original, with what it was given.
@@ -305,8 +585,10 @@ unsafe extern "system" fn present(this: *mut c_void, interval: u32, flags: u32) 
 }
 
 unsafe extern "system" fn present1(this: *mut c_void, interval: u32, flags: u32, params: *const DXGI_PRESENT_PARAMETERS) -> HRESULT {
+    hook_table(this);
     let depth = Depth::enter();
     if depth.is_some() {
+        CALLS.fetch_add(1, Ordering::Relaxed);
         on_present(this, flags);
     }
     // SAFETY: as above.
@@ -316,13 +598,21 @@ unsafe extern "system" fn present1(this: *mut c_void, interval: u32, flags: u32,
 unsafe extern "system" fn resize(this: *mut c_void, count: u32, w: u32, h: u32, format: DXGI_FORMAT, flags: u32) -> HRESULT {
     forget(this);
     // SAFETY: as above.
-    unsafe { std::mem::transmute::<usize, ResizeFn>(RESIZE.load(Ordering::Acquire))(this, count, w, h, format, flags) }
+    let r = unsafe { std::mem::transmute::<usize, ResizeFn>(RESIZE.load(Ordering::Acquire))(this, count, w, h, format, flags) };
+    if r.is_ok() {
+        hook_table(this);
+    }
+    r
 }
 
 unsafe extern "system" fn resize1(this: *mut c_void, count: u32, w: u32, h: u32, format: DXGI_FORMAT, flags: u32, masks: *const u32, queues: *const *mut c_void) -> HRESULT {
     forget(this);
     // SAFETY: as above.
-    unsafe { std::mem::transmute::<usize, Resize1Fn>(RESIZE1.load(Ordering::Acquire))(this, count, w, h, format, flags, masks, queues) }
+    let r = unsafe { std::mem::transmute::<usize, Resize1Fn>(RESIZE1.load(Ordering::Acquire))(this, count, w, h, format, flags, masks, queues) };
+    if r.is_ok() {
+        hook_table(this);
+    }
+    r
 }
 
 type CreateForHwndFn = unsafe extern "system" fn(*mut c_void, *mut c_void, HWND, *const c_void, *const c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
@@ -340,6 +630,8 @@ fn made(device: *mut c_void, out: *mut *mut c_void) {
     }
     // SAFETY: the device given and the swap chain made, both alive here.
     let chain = unsafe { *out } as usize;
+    // A table a layer put its own Present and Present1 in (Streamline's frame generation).
+    hook_table(chain as *mut c_void);
     // A new swap chain may lie where an old one did: nothing known of that one holds for it.
     UNKNOWN.store(0, Ordering::Release);
     {
@@ -404,6 +696,9 @@ unsafe extern "system" fn color_space(this: *mut c_void, space: DXGI_COLOR_SPACE
     if r.is_ok() {
         *SPACE.lock().unwrap_or_else(PoisonError::into_inner) = Some((this as usize, space.0));
         crate::log!("screen: the swap chain's colour space is {}", space.0);
+        // The first sight of a swap chain a layer made: its making never came through DXGI's own
+        // functions, so `made` did not see it.
+        hook_table(this);
     }
     r
 }
@@ -449,6 +744,8 @@ static IDLE: AtomicU32 = AtomicU32::new(0);
 const IDLE_PRESENTS: u32 = 240;
 /// The swap chain whose queue could not be found (0: none).
 static UNKNOWN: AtomicUsize = AtomicUsize::new(0);
+/// When finding it was last tried (ms since DriveHUD started): tried again after two seconds.
+static UNKNOWN_AT: AtomicU64 = AtomicU64::new(0);
 /// Presents with the gauge drawn under the interface.
 static UNDER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -474,6 +771,16 @@ fn forget(this: *mut c_void) {
     }
 }
 
+/// Says once every few seconds why a swap chain is not drawn on.
+static MISSED_SAID: AtomicU64 = AtomicU64::new(0);
+fn missed(this: *mut c_void, why: &str) {
+    let now = now_ms();
+    let last = MISSED_SAID.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 5000 && MISSED_SAID.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        crate::log!("screen: the swap chain at {:#x} is not drawn on: {why}", this as usize);
+    }
+}
+
 fn on_present(this: *mut c_void, flags: u32) {
     // DXGI_PRESENT_TEST shows nothing.
     if flags & 1 != 0 || !super::shown() {
@@ -493,13 +800,22 @@ fn on_present(this: *mut c_void, flags: u32) {
 }
 
 fn draw(this: *mut c_void) -> bool {
+    // A layer's own table (Streamline's frame generation): put the same hook on its entries.
+    hook_table(this);
     // SAFETY: `this` is the swap chain being presented, alive through the call; borrowed, not
     // released.
     let Some(chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&this) }) else { return false };
-    let Ok(chain3) = chain.cast::<IDXGISwapChain3>() else { return false };
+    let Ok(chain3) = chain.cast::<IDXGISwapChain3>() else {
+        missed(this, "it has no IDXGISwapChain3");
+        return false;
+    };
     // SAFETY: plain queries on a live swap chain.
-    let Ok(desc) = (unsafe { chain3.GetDesc1() }) else { return false };
-    if UNKNOWN.load(Ordering::Acquire) == this as usize {
+    let Ok(desc) = (unsafe { chain3.GetDesc1() }) else {
+        missed(this, "GetDesc1 failed");
+        return false;
+    };
+    // A swap chain whose queue was not found is tried again after two seconds, not given up.
+    if UNKNOWN.load(Ordering::Acquire) == this as usize && now_ms().saturating_sub(UNKNOWN_AT.load(Ordering::Acquire)) < 2000 {
         return false;
     }
     let mut kept = CHAIN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -510,6 +826,10 @@ fn draw(this: *mut c_void) -> bool {
         }
         *kept = attach(&chain3, this as usize, desc.BufferCount);
         if kept.is_none() {
+            if UNKNOWN.load(Ordering::Acquire) != this as usize {
+                UNKNOWN.store(this as usize, Ordering::Release);
+                UNKNOWN_AT.store(now_ms(), Ordering::Release);
+            }
             return false;
         }
     }
@@ -524,7 +844,10 @@ fn draw(this: *mut c_void) -> bool {
     }
     // SAFETY: plain queries; the buffer is held only through this present.
     let index = unsafe { chain3.GetCurrentBackBufferIndex() } as usize;
-    let Ok(back) = (unsafe { chain3.GetBuffer::<ID3D12Resource>(index as u32) }) else { return false };
+    let Ok(back) = (unsafe { chain3.GetBuffer::<ID3D12Resource>(index as u32) }) else {
+        missed(this, "GetBuffer failed");
+        return false;
+    };
     // A look's answer, once vodka's list with its copies has run.
     super::aside::answer();
     // Drawn under the game's interface already ([`copy_resource`]), on this buffer or, with
@@ -608,8 +931,11 @@ fn attach(chain: &IDXGISwapChain3, at: usize, buffers: u32) -> Option<Chain> {
                 q
             }
             Err(e) => {
-                crate::log!("screen: the queue of this swap chain is not known ({e}): nothing drawn on it");
+                if UNKNOWN.load(Ordering::Acquire) != at {
+                    crate::log!("screen: the queue of this swap chain is not known ({e}): nothing drawn on it yet (tried again in two seconds)");
+                }
                 UNKNOWN.store(at, Ordering::Release);
+                UNKNOWN_AT.store(now_ms(), Ordering::Release);
                 return None;
             }
         },

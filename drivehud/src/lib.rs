@@ -64,7 +64,7 @@ fn worker() {
         if said.elapsed() >= Duration::from_secs(60) {
             said = Instant::now();
             let (drawn, missed) = screen::present::counts();
-            log!("screen: {drawn} presents drawn on ({} with the gauge under the game's interface), {missed} missed", screen::present::under_count());
+            log!("screen: {drawn} presents drawn on ({} with the gauge under the game's interface), {missed} missed, calls={}", screen::present::under_count(), screen::present::calls());
         }
         std::thread::sleep(Duration::from_millis(8));
     }
