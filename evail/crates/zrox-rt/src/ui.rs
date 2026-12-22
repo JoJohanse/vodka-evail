@@ -651,6 +651,31 @@ pub fn game_movies() -> Vec<GameMovie> {
     out
 }
 
+/// Whether the game has the movie `name` on screen now (`c"map_scripted_movie"`: its full map).
+pub fn game_movie_shown(name: &core::ffi::CStr) -> bool {
+    let name = name.to_bytes_with_nul();
+    // SAFETY: as in [`game_movies`]; the name is read up to the first byte that differs, so never
+    // past its end.
+    unsafe {
+        let lock = game_addr(g::DRAW_LIST_LOCK);
+        call!(g::LOCK_ENTER, fn(usize))(lock);
+        let list = game_addr(g::DRAW_LIST);
+        let count = rd::<u32>(list + 4).min(256) as usize;
+        let items = rd::<usize>(list + 8);
+        let shown = items != 0
+            && (0..count).any(|i| {
+                let c = rd::<usize>(items + 8 * i);
+                if c == 0 || rd::<usize>(c) != game_addr(g::MOVIE_COMPONENT_VTABLE) {
+                    return false;
+                }
+                let at = rd::<usize>(c + mc::NAME);
+                at != 0 && name.iter().enumerate().all(|(n, b)| rd::<u8>(at + n) == *b)
+            });
+        call!(g::LOCK_LEAVE, fn(usize))(lock);
+        shown
+    }
+}
+
 /// Whether a component is in the draw list now. Call with the list's lock held.
 unsafe fn drawn(component: usize) -> bool {
     let list = game_addr(g::DRAW_LIST);

@@ -55,6 +55,24 @@ thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
+/// The graphics card drawn on (its device's LUID; for the log).
+static CARD: AtomicU64 = AtomicU64::new(0);
+
+/// The graphics card the game draws on, in words: its name, maker, memory and driver.
+pub fn card() -> Option<String> {
+    let luid = CARD.load(Ordering::Relaxed);
+    let luid = windows::Win32::Foundation::LUID { LowPart: luid as u32, HighPart: (luid >> 32) as i32 };
+    // SAFETY: plain queries.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(luid).ok()?;
+        let desc = adapter.GetDesc().ok()?;
+        let name = String::from_utf16_lossy(&desc.Description);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).map(|v| format!("{}.{}.{}.{}", v >> 48, v >> 32 & 0xFFFF, v >> 16 & 0xFFFF, v & 0xFFFF)).unwrap_or_else(|_| "unknown".into());
+        Some(format!("graphics card {} (maker {:#06x}, {} MB), driver {driver}", name.trim_end_matches('\0'), desc.VendorId, desc.DedicatedVideoMemory >> 20))
+    }
+}
+
 /// Whether the swap chain's pictures are HDR10 (PQ, BT.2020).
 pub fn pq() -> bool {
     PQ.load(Ordering::Relaxed)
@@ -609,6 +627,9 @@ fn attach(chain: &IDXGISwapChain3, at: usize, buffers: u32) -> Option<Chain> {
         return None;
     }
     let device = device?;
+    // SAFETY: a plain query.
+    let luid = unsafe { device.GetAdapterLuid() };
+    CARD.store(u64::from(luid.LowPart) | (luid.HighPart as u32 as u64) << 32, Ordering::Relaxed);
     let gpu = Gpu::new(device.clone()).inspect_err(|e| crate::log!("screen: no views ({e})")).ok()?;
     let lists = Lists::new(&device, queue, buffers).inspect_err(|e| crate::log!("screen: no command lists ({e})")).ok()?;
     // SAFETY: plain queries; the buffers are let go at once.

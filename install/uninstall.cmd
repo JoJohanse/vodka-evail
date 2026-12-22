@@ -1,5 +1,5 @@
 @echo off
-rem Takes Evail's DriveHUD out of vodka's mods folder.
+rem Takes Evail's DriveHUD out of the mods folder of vodka or larp-more-better.
 if not exist "%~dp0files\setup.ps1" goto unzip
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0files\setup.ps1" uninstall %*
 set "CODE=%ERRORLEVEL%"

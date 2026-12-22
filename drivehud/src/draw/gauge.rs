@@ -59,6 +59,12 @@ pub struct Gauge {
     pub roll: Option<i16>,
     /// The hazard lights are in the lit half of their blink.
     pub blink: bool,
+    /// The dashboard's small meters in percent (2026-12-22): the petrol left, how whole the engine
+    /// is, the nitrous left; `None` where the vehicle has none. And whether the nitrous is on.
+    pub fuel: Option<u8>,
+    pub engine: Option<u8>,
+    pub nitrous: Option<u8>,
+    pub boosting: bool,
     /// The GPS route, above the gauge (None: no route, or not wanted).
     pub route: Option<route::Directions>,
 }
@@ -471,6 +477,35 @@ fn icon(l: &mut Layer, name: &str, (cx, cy): (f32, f32), s: f32, ink: Col) {
             let (ox, oy) = p(0.0, 0.08);
             l.arc((ox, oy), 0.7 * r, w, 300.0, 300.0, 1.0, |_| ink);
             line(l, (0.0, -0.9), (0.0, -0.05));
+        }
+        // A petrol pump with its hose.
+        "fuel" => {
+            l.round_rect((cx - 0.8 * r, cy - 0.85 * r, cx + 0.25 * r, cy + 0.85 * r), 0.18 * r, Some(w), |_| (ink, 1.0));
+            l.poly(&[p(-0.52, -0.55), p(-0.03, -0.55), p(-0.03, -0.1), p(-0.52, -0.1)], ink, 1.0);
+            line(l, (-0.95, 0.85), (0.4, 0.85));
+            line(l, (0.25, 0.1), (0.5, 0.1));
+            line(l, (0.5, 0.1), (0.5, 0.5));
+            line(l, (0.5, 0.5), (0.85, 0.5));
+            line(l, (0.85, 0.5), (0.85, -0.3));
+            line(l, (0.85, -0.3), (0.5, -0.7));
+        }
+        // An engine block, as on a car's warning lamp.
+        "motor" => {
+            line(l, (-0.3, -0.72), (0.35, -0.72));
+            line(l, (0.02, -0.72), (0.02, -0.42));
+            let block = [(-0.45, -0.42), (0.35, -0.42), (0.58, -0.15), (0.58, 0.0), (0.78, 0.0), (0.78, -0.25), (0.98, -0.25), (0.98, 0.6), (0.78, 0.6), (0.78, 0.35), (0.58, 0.35), (0.58, 0.68), (-0.15, 0.68), (-0.45, 0.38)];
+            for i in 0..block.len() {
+                line(l, block[i], block[(i + 1) % block.len()]);
+            }
+            line(l, (-0.45, 0.05), (-0.92, 0.05));
+            line(l, (-0.92, -0.32), (-0.92, 0.42));
+        }
+        // A gas bottle with its valve.
+        "nitrous" => {
+            line(l, (-0.38, -0.9), (0.38, -0.9));
+            line(l, (0.0, -0.9), (0.0, -0.55));
+            l.round_rect((cx - 0.5 * r, cy - 0.55 * r, cx + 0.5 * r, cy + 0.95 * r), 0.42 * r, Some(w), |_| (ink, 1.0));
+            l.poly(&[p(-0.5, 0.0), p(0.5, 0.0), p(0.5, 0.45), p(-0.5, 0.45)], ink, 1.0);
         }
         // A padlock.
         "lock" => {
@@ -1107,7 +1142,8 @@ mod tests {
         let revs = !matches!(kind, 12..=16);
         Gauge {
             kind, kmh: 187, top_kmh: 296, gear: revs.then_some(5), rpm: revs.then_some(5400), redline: if revs { 7200 } else { 0 },
-            height_m: Some(152), altitude_m: 171, climb_dm: 42, pitch: Some(6), roll: Some(-14), functions: 1 | 2 | 32, blink: true, ..car()
+            height_m: Some(152), altitude_m: 171, climb_dm: 42, pitch: Some(6), roll: Some(-14), functions: 1 | 2 | 32, blink: true,
+            fuel: revs.then_some(62), engine: revs.then_some(88), nitrous: revs.then_some(75), ..car()
         }
     }
 
@@ -1136,6 +1172,28 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_has_the_meters_the_vehicle_has() {
+        let size = |g: &Gauge| render(&Gauge { style: DASHBOARD, ..g.clone() }, 1440).map(|p| (p.width, p.height)).unwrap();
+        for kind in [1, 11] {
+            let all = driven(kind);
+            let none = Gauge { fuel: None, engine: None, nitrous: None, ..all.clone() };
+            let electric = Gauge { fuel: None, nitrous: None, ..all.clone() };
+            assert!(size(&all).1 > size(&none).1, "kind {kind}: a strip under the dials");
+            // Fitting nitrous, or losing it, does not make the plate jump.
+            assert_eq!(size(&all), size(&electric), "kind {kind}");
+            for other in [Gauge { fuel: Some(5), ..all.clone() }, Gauge { engine: Some(10), ..all.clone() }, Gauge { nitrous: Some(0), ..all.clone() }, Gauge { boosting: true, ..all.clone() }] {
+                let (a, b) = (render(&Gauge { style: DASHBOARD, ..all.clone() }, 1440).unwrap(), render(&Gauge { style: DASHBOARD, ..other }, 1440).unwrap());
+                assert!(a.pixels != b.pixels, "kind {kind}: each shows");
+            }
+        }
+        // No other style shows them.
+        for style in [STANDARD, MINIMAL, WINDSHIELD] {
+            let (a, b) = (render(&Gauge { style, ..driven(2) }, 1440).unwrap(), render(&Gauge { style, fuel: None, engine: None, nitrous: None, ..driven(2) }, 1440).unwrap());
+            assert!(a.pixels == b.pixels, "style {style}");
+        }
+    }
+
+    #[test]
     fn the_horizon_follows_the_aircraft() {
         // The middle of the attitude indicator's left and right side: sky or ground.
         let sky = |pitch: i16, roll: i16, x: u32| {
@@ -1156,7 +1214,8 @@ mod tests {
         let Ok(dir) = std::env::var("GAUGE_PREVIEW_DIR") else { return };
         let vehicles = [
             ("bil", Gauge { route: Some(route::Directions { color: 0x40_D8E8, left: "3.4 km".into(), turn: Some((90, "250 m".into())) }), kind: 2, name: "Banshee".into(), kmh: 187, top_kmh: 296, rpm: Some(5400), functions: 1 | 2, ..driven(2) }),
-            ("bil-rodt", Gauge { route: Some(route::Directions { color: 0xF0_5AB4, left: "850 m".into(), turn: Some((180, "40 m".into())) }), kind: 5, name: "Dubsta".into(), kmh: 0, top_kmh: 172, gear: Some(1), rpm: Some(6050), redline: 5952, functions: 8 | 32, ..driven(5) }),
+            ("bil-rodt", Gauge { route: Some(route::Directions { color: 0xF0_5AB4, left: "850 m".into(), turn: Some((180, "40 m".into())) }), kind: 5, name: "Dubsta".into(), kmh: 0, top_kmh: 172, gear: Some(1), rpm: Some(6050), redline: 5952, functions: 8 | 32, fuel: Some(9), engine: Some(44), nitrous: None, ..driven(5) }),
+            ("bil-nitro", Gauge { route: None, kind: 3, name: "Comet".into(), kmh: 243, top_kmh: 310, gear: Some(6), rpm: Some(6900), functions: 0, fuel: Some(31), engine: Some(22), nitrous: Some(46), boosting: true, ..driven(3) }),
             ("motorsykkel", Gauge { route: Some(route::Directions { color: 0xA0_6AF0, left: "12 km".into(), turn: Some((-45, "700 m".into())) }), kind: 11, name: "Sanchez".into(), kmh: 142, top_kmh: 210, gear: Some(4), rpm: Some(8200), redline: 10500, functions: 1, ..driven(11) }),
             ("sykkel", Gauge { route: Some(route::Directions { color: 0x40_D8E8, left: "180 m".into(), turn: None }), kind: 12, name: "BMX".into(), kmh: 23, top_kmh: 38, functions: 0, ..driven(12) }),
             ("baat", Gauge { kind: 13, name: "Squalo".into(), kmh: 61, top_kmh: 95, heading: 32, functions: 0, ..driven(13) }),
@@ -1287,6 +1346,7 @@ mod tests {
             ..ListMenu::default()
         };
         let binding = ListMenu { note: "Press the key for \"Lock doors\"".into(), highlighted: Some(8), keys: keys(&[("Esc", "cancel"), ("Bksp", "remove key")]), ..menu.clone() };
+        let unknown = render_menu(&crate::unknown_build(), 1440).expect("drawn without rows");
         let first = ListMenu { note: "The vehicle functions got keys 1 2 3 4 5 6 7. Tab on a row changes its key.".into(), highlighted: Some(0), ..menu.clone() };
         let t = std::time::Instant::now();
         let drawn = render_menu(&menu, 1440).expect("drawn");
@@ -1296,7 +1356,7 @@ mod tests {
         // Double size, for the PortWatch banner.
         let big = render(&Gauge { kind: 2, kmh: 214, top_kmh: 296, gear: Some(6), rpm: Some(6300), redline: 7200, flags: ENGINE_ON, name: "Banshee".into(), keys: car_keys(), ..car() }, 2880).expect("drawn");
         let mph = render(&Gauge { kind: 2, kmh: 187, top_kmh: 296, gear: Some(5), rpm: Some(5400), redline: 7200, flags: ENGINE_ON | MPH, name: "Banshee".into(), keys: car_keys(), ..car() }, 1440).expect("drawn");
-        for (file, p) in [("meny", drawn), ("meny-tast", render_menu(&binding, 1440).expect("drawn")), ("meny-1080", render_menu(&menu, 1080).expect("drawn")), ("mph", mph), ("meny-start", render_menu(&first, 1440).expect("drawn")), ("banner-gauge", big), ("banner-meny", render_menu(&menu, 2880).expect("drawn"))] {
+        for (file, p) in [("meny", drawn), ("meny-tast", render_menu(&binding, 1440).expect("drawn")), ("meny-ukjent", unknown), ("meny-1080", render_menu(&menu, 1080).expect("drawn")), ("mph", mph), ("meny-start", render_menu(&first, 1440).expect("drawn")), ("banner-gauge", big), ("banner-meny", render_menu(&menu, 2880).expect("drawn"))] {
             let mut bytes = Vec::with_capacity(8 + p.pixels.len() * 4);
             bytes.extend_from_slice(&p.width.to_le_bytes());
             bytes.extend_from_slice(&p.height.to_le_bytes());

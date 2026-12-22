@@ -792,6 +792,48 @@ pub unsafe fn vehicle_drivetrain(veh: usize) -> Option<(i32, f32, f32)> {
     sane.then_some((gear, rpm, redline))
 }
 
+/// What a vehicle carries in its engine component ([`vehicle_stores`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stores {
+    /// Petrol: what the tanks hold together and how much is in them. `None` without a tank.
+    pub fuel: Option<(f32, f32)>,
+    /// Nitrous: what the bottle holds and how much is in it. `None` without one.
+    pub nitrous: Option<(f32, f32)>,
+    /// The nitrous is on.
+    pub boosting: bool,
+}
+
+/// The petrol and the nitrous a vehicle has, read where the game's own commands read them
+/// (2026-12-22, from the code of _GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL, _HAS_NITROUS,
+/// _SET_NITROUS_LEVEL and _IS_NITROUS_ACTIVE): the engine component (slot 0x12) has the nitrous's
+/// level and capacity (f32 at 0xA4 and 0xA8), whether it is on (byte at 0xAC), and its petrol tanks
+/// (count at 0xC4, a pointer at 0xC8 to 0x14 bytes a tank: capacity and level, f32). There is no
+/// command that tells the nitrous's level. `None` for a vehicle without that component.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn vehicle_stores(veh: usize) -> Option<Stores> {
+    let cols = vehicle_component_slots(veh)?;
+    let (engine, size) = vehicle_component(veh, 0x12, cols)?;
+    if size < 0xD0 {
+        return None;
+    }
+    let (count, tanks) = (rd::<u32>(engine + 0xC4) as usize, rd::<usize>(engine + 0xC8));
+    let fuel = if (1..=8).contains(&count) && plausible(tanks) {
+        let sum = |at: usize| (0..count).map(|i| rd::<f32>(tanks + i * 0x14 + at)).sum::<f32>();
+        store(sum(0), sum(4))
+    } else {
+        None
+    };
+    let nitrous = store(rd::<f32>(engine + 0xA8), rd::<f32>(engine + 0xA4));
+    Some(Stores { fuel, nitrous, boosting: nitrous.is_some() && rd::<u8>(engine + 0xAC) & 1 != 0 })
+}
+
+/// A store of `capacity` with `level` in it, if both are in reason.
+fn store(capacity: f32, level: f32) -> Option<(f32, f32)> {
+    (capacity > 0.0 && capacity < 1.0e6 && level >= 0.0 && level <= capacity * 1.5).then(|| (capacity, level.min(capacity)))
+}
+
 /// Where the automatic gearbox plans its next upshift (rpm, f32 at 0xC8 of the transmission
 /// component; it moves with the throttle): see [`vehicle_drivetrain`].
 ///

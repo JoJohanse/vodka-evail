@@ -1276,6 +1276,22 @@ mod pad_share {
     const NAV_TURN: usize = 1756;
     const NAV_TURN_AT: usize = 1760;
 
+    // 2026-12-22: the dashboard's meters (crate::speedo::meters), and, from the
+    // host, the mods beside this one (1768 is free).
+    const METERS: usize = 1764;
+    const BESIDE: usize = 1772;
+    const BESIDE_ARROWS: u32 = 2;
+
+    /// Publishes the meters ([`super::meters_word`]).
+    pub fn write_meters(page: usize, meters: u32) {
+        word(page, METERS).store(meters, Ordering::Relaxed);
+    }
+
+    /// Whether the host says that another mod lays arrows on the road.
+    pub fn arrows_beside(page: usize) -> bool {
+        word(page, BESIDE).load(Ordering::Relaxed) & BESIDE_ARROWS != 0
+    }
+
     /// Publishes the route's strip: colour, metres left, turn, metres to it.
     pub fn write_directions(page: usize, d: Option<(u32, u32, i32, u32)>) {
         if let Some((color, left, turn, at)) = d {
@@ -1356,6 +1372,25 @@ pub fn publish_attitude(pitch: f32, roll: f32) {
     };
     let cdeg = |v: f32| if v.is_finite() { (v.clamp(-360.0, 360.0) * 100.0) as i32 } else { i32::MIN };
     pad_share::write_attitude(p, cdeg(pitch), cdeg(roll));
+}
+
+/// The dashboard's meters in one word: the petrol, the engine and the nitrous in whole percent and
+/// one (0: none), a byte each from the lowest on, and bit 24 while the nitrous is on.
+fn meters_word(m: crate::speedo::Meters) -> u32 {
+    let byte = |v: Option<f32>| v.filter(|v| v.is_finite()).map_or(0, |v| (v.clamp(0.0, 1.0) * 100.0 + 0.5) as u32 + 1);
+    byte(m.fuel) | byte(m.engine) << 8 | byte(m.nitrous) << 16 | u32::from(m.boosting) << 24
+}
+
+/// The dashboard's meters (crate::speedo::meters).
+pub fn publish_meters(m: crate::speedo::Meters) {
+    if let Some(p) = pad_share::found().filter(|&p| pad_share::host_draws(p)) {
+        pad_share::write_meters(p, meters_word(m));
+    }
+}
+
+/// Whether another mod lays arrows on the road (crate::speedo::arrows_elsewhere).
+pub fn arrows_elsewhere() -> bool {
+    pad_share::found().is_some_and(pad_share::arrows_beside)
 }
 
 /// The GPS route above the gauge (crate::speedo::directions).

@@ -87,6 +87,11 @@ const NAV_COLOR: usize = 1748;
 const NAV_LEFT: usize = 1752;
 const NAV_TURN: usize = 1756;
 const NAV_TURN_AT: usize = 1760;
+/// The dashboard's meters (zrox `speedo::meters`, 2026-12-22): the petrol, the engine and the
+/// nitrous in percent and one (0: none), a byte each, and bit 24 while the nitrous is on.
+const METERS: usize = 1764;
+/// To the mod: what runs beside DriveHUD (`beside`): bit 0 x3GPS, bit 1 its arrows on the road.
+const BESIDE: usize = 1772;
 /// The hazard lights' bit in [`SPEED_FUNCS`], and half their blink.
 const HAZARD: u32 = 2;
 const BLINK: Duration = Duration::from_millis(420);
@@ -518,6 +523,11 @@ struct State {
     left_held: bool,
     /// The menu was last worked from a pad: its bottom line shows the pad's buttons.
     pad_used: bool,
+    /// A pad's button came once (said in the log).
+    pad_seen: bool,
+    /// x3GPS, looked for now and then, and what was last found.
+    beside: crate::beside::Beside,
+    found: crate::beside::Found,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -571,6 +581,7 @@ pub fn poll() {
         return;
     }
     crate::input::hook_sdl();
+    crate::input::hook_xinput_late();
     let focused = crate::input::focused();
     let keys = if focused { crate::input::keys() } else { Vec::new() };
     let (pad_buttons, left_y) = crate::input::pad();
@@ -628,6 +639,10 @@ pub fn poll() {
     s.pad_before = pad_buttons;
     if chord {
         s.pad_swallow |= PAD_CHORD;
+    }
+    if pad_new != 0 && !s.pad_seen {
+        s.pad_seen = true;
+        crate::log!("input: a controller's buttons come");
     }
     // The menu's bottom line follows what was pressed last: a pad button or a key.
     if chord || pad_new != 0 {
@@ -687,6 +702,16 @@ pub fn poll() {
             break;
         }
         s.pending.pop_front();
+    }
+    if let Some(found) = s.beside.look(now) {
+        word(BESIDE).store(u32::from(found.x3gps) | u32::from(found.arrows) << 1, Ordering::Relaxed);
+        if found != s.found {
+            s.found = found;
+            crate::log!(
+                "host: x3GPS {}",
+                if !found.x3gps { "is gone" } else if found.arrows { "is here: its arrows show the way to your own mark, DriveHUD's none there" } else { "is here, its own arrows off" }
+            );
+        }
     }
     let extra = s.pending.len().saturating_sub(8);
     s.pending.drain(..extra);
@@ -830,6 +855,8 @@ fn read_gauge() -> crate::draw::gauge::Gauge {
     let gear = r(SPEED_GEAR) as i32;
     let (rpm, redline) = (r(SPEED_RPM), r(SPEED_REDLINE));
     let (style, functions) = ((r(LAYOUT) >> 16) & 0xFF, r(SPEED_FUNCS));
+    let meters = if style == crate::draw::gauge::DASHBOARD { r(METERS) } else { 0 };
+    let meter = |n: u32| ((meters >> (8 * n)) as u8).checked_sub(1);
     crate::draw::gauge::Gauge {
         kind,
         kmh: (cms as f32 * 0.036).round() as u32,
@@ -851,6 +878,10 @@ fn read_gauge() -> crate::draw::gauge::Gauge {
         pitch: if style == 0 { None } else { degrees(r(ATT_PITCH)) },
         roll: if style == 0 { None } else { degrees(r(ATT_ROLL)) },
         blink: style != 0 && functions & HAZARD != 0 && blink_lit(),
+        fuel: meter(0),
+        engine: meter(1),
+        nitrous: meter(2),
+        boosting: meters >> 24 & 1 != 0,
         route: (word(NAV_SHOW).load(Ordering::Acquire) == 1).then(read_route),
     }
 }

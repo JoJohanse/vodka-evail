@@ -420,7 +420,7 @@ pub(crate) fn record(
     gauge_too: bool,
 ) -> Vec<ID3D12Resource> {
     let out = ([width, height], format);
-    let gauge = (gauge_too && gauge_shown()).then(|| record_gauge(host, list, back, out, aside::step(Instant::now()))).flatten();
+    let gauge = (gauge_too && gauge_shown()).then(|| record_gauge(host, list, back, out, aside::step(Instant::now(), height))).flatten();
     let menu = menu_shown().then(|| record_menu(host, list, back, out)).flatten();
     gauge.into_iter().chain(menu).collect()
 }
@@ -435,7 +435,7 @@ pub(crate) fn record_gauge_under(
     width: u32,
     height: u32,
 ) -> Option<ID3D12Resource> {
-    record_gauge(host, list, back, ([width, height], format), aside::step(Instant::now()))
+    record_gauge(host, list, back, ([width, height], format), aside::step(Instant::now(), height))
 }
 
 /// What is kept for `output` in `slot`, empty for another one than the last.

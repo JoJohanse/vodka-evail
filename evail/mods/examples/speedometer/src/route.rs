@@ -174,6 +174,8 @@ pub struct State {
     told: Option<(usize, u32)>,
     /// The game refused a marker: not tried again until this time (it has 64, its races use them).
     wait_until: u64,
+    /// x3GPS's arrows show the way.
+    theirs: bool,
 }
 
 impl State {
@@ -192,6 +194,18 @@ impl State {
         }
         if let Some(p) = self.pin.take() {
             remove(g, owner, p.markers.into_iter());
+        }
+    }
+
+    /// Takes the arrows away, but not the pin.
+    fn clear_rows(&mut self, g: &Game<'_>) {
+        self.lead_since = None;
+        if self.row.is_none() && self.lead.is_none() {
+            return;
+        }
+        let owner = self.owner(g);
+        for row in self.row.take().into_iter().chain(self.lead.take().map(|l| l.row)) {
+            remove(g, owner, row.markers());
         }
     }
 
@@ -482,7 +496,18 @@ pub fn step(g: &Game<'_>, s: &mut State, gauge: &mut crate::gauge::State, hud: b
         s.clear(g);
         return;
     }
-    s.signs(g, now, &r, left, drive, color, next.as_ref());
+    // x3GPS lays the game's arrows along the way to the player's own mark: they are the arrows
+    // there, and the pin is ours (2026-12-22). Two rows of them would fight for the game's few.
+    let theirs = slot == 0 && speedo::arrows_elsewhere();
+    if theirs != s.theirs {
+        s.theirs = theirs;
+        zrox::log!("route: the arrows on the road are {}", if theirs { "x3GPS's here" } else { "DriveHUD's" });
+    }
+    if theirs {
+        s.clear_rows(g);
+    } else {
+        s.signs(g, now, &r, left, drive, color, next.as_ref());
+    }
     // The player's own mark on the map may lie off the road the route ends on.
     let end = r.at(0.0);
     let goal = match g.waypoint() {

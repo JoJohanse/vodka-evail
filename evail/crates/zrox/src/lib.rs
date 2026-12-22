@@ -165,6 +165,28 @@ pub mod speedo {
         crate::runtime::publish_attitude(pitch, roll);
     }
 
+    /// The dashboard's small meters (2026-12-22), each 0 to 1 and `None` where the vehicle has none:
+    /// the petrol left, how whole the engine is, the nitrous left, and whether that is on. Before
+    /// [`show`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Meters {
+        pub fuel: Option<f32>,
+        pub engine: Option<f32>,
+        pub nitrous: Option<f32>,
+        pub boosting: bool,
+    }
+
+    /// Shows them (in the Dashboard style).
+    pub fn meters(m: Meters) {
+        crate::runtime::publish_meters(m);
+    }
+
+    /// Whether another mod lays arrows on the road along the route to the player's own mark now
+    /// (x3GPS with its arrows on): the host tells.
+    pub fn arrows_elsewhere() -> bool {
+        crate::runtime::arrows_elsewhere()
+    }
+
     /// What the strip above the gauge says of the GPS route (2026-12-18).
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Directions {

@@ -137,6 +137,7 @@ fn register(m: &mut Mod) {
                 keys: KEYS_ON.load(Relaxed),
                 mph: MPH.load(Relaxed),
                 lamps: STYLE.load(Relaxed) != 0,
+                meters: STYLES[STYLE.load(Relaxed) % STYLES.len()].0 == zrox::speedo::DASHBOARD,
                 hide_in_first_person: HIDE_FIRST_PERSON.load(Relaxed),
             };
             route::step(g, &mut route, &mut gauge, show.on && ROUTE_HUD.load(Relaxed), ROUTE_ROAD.load(Relaxed) && !clean);
@@ -171,7 +172,7 @@ fn rows() -> Vec<Row> {
             .description("Your keys for the vehicle's functions above the speedometer, each lit while it is on."),
         Row::action("Style")
             .detail(STYLES[STYLE.load(Relaxed) % STYLES.len()].1)
-            .description("Standard: a dial for what you drive. Minimal: the numbers and the lamps that are on. Dashboard: speed and revs side by side like a real car, an instrument panel in aircraft. Windshield: numbers on the screen without a box."),
+            .description("Standard: a dial for what you drive. Minimal: the numbers and the lamps that are on. Dashboard: speed and revs side by side like a real car, with fuel, engine and nitrous, and an instrument panel in aircraft. Windshield: numbers on the screen without a box."),
         Row::action("Units")
             .detail(if MPH.load(Relaxed) { "mph" } else { "km/h" })
             .description("The speed in km/h or mph. Boats and aircraft show knots too."),
@@ -185,8 +186,11 @@ fn rows() -> Vec<Row> {
             .description("Hides the speedometer in first person, where the vehicle's own dashboard shows."),
         Row::toggle("Route in HUD", ROUTE_HUD.load(Relaxed))
             .description("The next turn and the distance left above the speedometer, in the route's colour on the map."),
-        Row::toggle("Route in world", ROUTE_ROAD.load(Relaxed))
-            .description("Big arrows at the next turn or exit and a pin at the goal, in the route's colour on the map. They come up earlier the faster you drive."),
+        Row::toggle("Route in world", ROUTE_ROAD.load(Relaxed)).description(if zrox::speedo::arrows_elsewhere() {
+            "A pin at the goal. x3GPS lays the arrows on the way to your own mark; on every other route DriveHUD puts big arrows at the next turn or exit."
+        } else {
+            "Big arrows at the next turn or exit and a pin at the goal, in the route's colour on the map. They come up earlier the faster you drive."
+        }),
         Row::toggle("Clean screen", CLEAN.load(Relaxed))
             .description("Hides everything this mod shows, for pictures and videos. Press it again to bring it back. Tab: give it a key."),
         // The host asks for the key and keeps it (it knows the row by its label).

@@ -127,6 +127,14 @@ impl<'g> Vehicle<'g> {
         unsafe { zrox_rt::engine::vehicle_shift_rpm(veh) }
     }
 
+    /// The petrol and the nitrous the vehicle carries (`None` for one without an engine of the
+    /// game's newer kind).
+    pub fn stores(&self) -> Option<zrox_rt::engine::Stores> {
+        let veh = self.live().ok()?;
+        // SAFETY: as in `drivetrain`.
+        unsafe { zrox_rt::engine::vehicle_stores(veh) }
+    }
+
     /// Whether the engine is on.
     pub fn is_engine_on(&self) -> Result<bool> {
         let mut a = Args::new();

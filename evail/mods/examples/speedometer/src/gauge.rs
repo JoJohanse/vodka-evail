@@ -49,6 +49,8 @@ pub struct State {
     /// The highest redline read in this vehicle (rpm, 0 none yet): the dial is scaled to it, so the
     /// scale stays put while driving (issue 9).
     redline: f32,
+    /// The meters' first reading in this vehicle was written to the log.
+    metered: bool,
 }
 
 impl State {
@@ -121,7 +123,20 @@ impl State {
         self.top = natives::vehicle_top_speed(g, handle).unwrap_or(0.0);
         self.hovering_ms = 0;
         self.redline = 0.0;
+        self.metered = false;
         zrox::log!("speedometer: {:?} \"{}\" top {:.0} km/h", self.kind, self.name, self.top * 3.6);
+    }
+
+    /// What the dashboard's small meters show.
+    fn meters(&mut self, g: &Game<'_>, v: &zrox::Vehicle<'_>, handle: ScriptHandle) -> speedo::Meters {
+        let stores = v.stores().unwrap_or_default();
+        let part = |s: Option<(f32, f32)>| s.map(|(capacity, level)| level / capacity);
+        let engine = natives::engine_health(g, handle);
+        if !self.metered {
+            self.metered = true;
+            zrox::log!("speedometer: petrol {:?}, engine {engine:?}, nitrous {:?}", stores.fuel, stores.nitrous);
+        }
+        speedo::Meters { fuel: part(stores.fuel), engine, nitrous: part(stores.nitrous), boosting: stores.boosting }
     }
 
     /// Where the player is, how they face and how fast they go, in a vehicle that uses the roads.
@@ -148,13 +163,15 @@ pub struct Show {
     pub mph: bool,
     /// The style has lamps for the vehicle's functions.
     pub lamps: bool,
+    /// The style has meters for the petrol, the engine and the nitrous.
+    pub meters: bool,
     /// Not in first person, where the car has a dashboard of its own.
     pub hide_in_first_person: bool,
 }
 
 /// One reading: the gauge for the vehicle the player is in, or hidden.
 pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
-    let Show { on, keys, mph, lamps, hide_in_first_person } = *show;
+    let Show { on, keys, mph, lamps, meters, hide_in_first_person } = *show;
     let now = g.now_ms();
     let dt = if s.last_ms == 0 { 100 } else { now.saturating_sub(s.last_ms).min(1000) as u32 };
     s.last_ms = now;
@@ -163,7 +180,8 @@ pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
         s.cutscene = cutscene;
         zrox::log!("speedometer: {}", if cutscene { "a cutscene plays, hidden" } else { "the cutscene is over" });
     }
-    let me = if on && !cutscene { g.player().ok() } else { None };
+    // Not on a black screen (into the game, back on the road), nor over the game's full map.
+    let me = if on && !cutscene && !natives::faded_out(g) && !g.full_map_shown() { g.player().ok() } else { None };
     let vehicle = me.as_ref().and_then(|me| me.vehicle().ok().flatten());
     let first_person = hide_in_first_person && vehicle.is_some() && natives::first_person(g);
     if first_person != s.first_person {
@@ -233,6 +251,8 @@ pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
         let shift = v.shift_rpm().unwrap_or(f32::NAN);
         zrox::log!("speedometer: redline {:.0} rpm (the gearbox shifts at {:.0} now)", redline, shift);
     }
+    let motor = !flying && !matches!(kind, Kind::Bicycle | Kind::Boat | Kind::JetSki);
+    speedo::meters(if meters && motor { s.meters(g, &v, handle) } else { speedo::Meters::default() });
     let r = Reading {
         speed,
         kind,

@@ -6,6 +6,7 @@
 //!
 //! `cargo run --release --example testapp -- <drivehud.dll> <out folder> [format] [seconds] [keys]`
 //! format: 8 (R8G8B8A8), 10 (R10G10B10A2), 10hdr (with the HDR10 colour space), 16 (RGBA16F).
+//! `TESTAPP_SIZE=3840x2160` and `TESTAPP_ADAPTER=warp` (or a part of a card's name) in the environment change those.
 
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -148,7 +149,8 @@ fn main() {
         _ => DXGI_FORMAT_R8G8B8A8_UNORM,
     };
     std::fs::create_dir_all(&out).unwrap();
-    let (w, h) = (1920u32, 1080u32);
+    let size = std::env::var("TESTAPP_SIZE").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
+    let (w, h): (u32, u32) = size.unwrap_or((1920, 1080));
 
     // The mod first, as vodka loads mods before anything else.
     unsafe { std::env::set_var("DRIVEHUD_DEMO", "1") };
@@ -180,7 +182,19 @@ fn main() {
 
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
         let mut device: Option<ID3D12Device> = None;
-        windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        // `TESTAPP_ADAPTER`: `warp` for Windows' own software card, or a part of a card's name.
+        let wanted = std::env::var("TESTAPP_ADAPTER").unwrap_or_default().to_lowercase();
+        let mut adapter: Option<IDXGIAdapter1> = None;
+        if wanted == "warp" {
+            adapter = Some(factory.EnumWarpAdapter().unwrap());
+        } else if !wanted.is_empty() {
+            adapter = (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(|a| String::from_utf16_lossy(&a.GetDesc1().unwrap().Description).to_lowercase().contains(&wanted));
+            assert!(adapter.is_some(), "no card named {wanted}");
+        }
+        windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(adapter.as_ref().map(|a| a.cast::<windows::core::IUnknown>().unwrap()).as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        if let Some(a) = &adapter {
+            println!("card: {}", String::from_utf16_lossy(&a.GetDesc1().unwrap().Description).trim_end_matches('\0'));
+        }
         let device = device.unwrap();
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
         let desc = DXGI_SWAP_CHAIN_DESC1 {

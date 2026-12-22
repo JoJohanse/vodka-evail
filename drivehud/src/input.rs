@@ -10,6 +10,8 @@
 //! DriveHUD itself reads the keys through what was in the slot before (so a menu of another mod
 //! that keeps keys from the game keeps them from DriveHUD too), and the pads with XInput and from
 //! what SDL answers vodka.
+//!
+//! larp-more-better reads the same ones; its `XInputGetState` is a delay import (`delay_slot`).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -168,6 +170,78 @@ unsafe extern "C" fn sdl_axis(pad: *mut c_void, axis: i32) -> i16 {
 
 // ---- Putting them in -----------------------------------------------------------------------
 
+/// Puts `detour` in `slot`; what was there before is in `keep` first, and returned.
+unsafe fn swap_slot(slot: *mut usize, detour: usize, keep: &AtomicUsize) -> Option<usize> {
+    // SAFETY: the caller's slot is one of a mapped module's, and stays.
+    unsafe {
+        let mut old: PAGE_PROTECTION_FLAGS = 0;
+        if VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old) == 0 {
+            return None;
+        }
+        // Another mod may write the slot at the same moment: what was there is kept first, and the
+        // slot changed only if it still holds that.
+        let at = AtomicUsize::from_ptr(slot);
+        let mut before = at.load(Ordering::Acquire);
+        loop {
+            keep.store(before, Ordering::Release);
+            match at.compare_exchange(before, detour, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => before = now,
+            }
+        }
+        let mut was = 0;
+        VirtualProtect(slot.cast(), 8, old, &mut was);
+        Some(before)
+    }
+}
+
+/// The slot of `function` from `dll` in the *delay* imports of the module at `base`: Windows'
+/// loader does not fill those, the module's own code does at its first call of the function, and
+/// until then they point into the module itself.
+unsafe fn delay_slot(base: usize, dll: &str, function: &str) -> Option<*mut usize> {
+    // SAFETY: as `patch_import`.
+    unsafe {
+        let rd32 = |at: usize| (at as *const u32).read_unaligned();
+        if (base as *const u16).read_unaligned() != 0x5A4D {
+            return None;
+        }
+        let nt = base + rd32(base + 0x3C) as usize;
+        if rd32(nt) != 0x4550 {
+            return None;
+        }
+        // Data directory 13; each entry is 32 bytes, its offsets from the base (attribute 1).
+        let table = rd32(nt + 24 + 0x70 + 13 * 8) as usize;
+        if table == 0 {
+            return None;
+        }
+        let mut desc = base + table;
+        while rd32(desc + 4) != 0 {
+            let dll_name = std::ffi::CStr::from_ptr((base + rd32(desc + 4) as usize) as *const std::ffi::c_char).to_string_lossy();
+            if rd32(desc) & 1 != 0 && dll_name.eq_ignore_ascii_case(dll) {
+                let (slots, names) = (base + rd32(desc + 12) as usize, base + rd32(desc + 16) as usize);
+                for i in 0.. {
+                    let thunk = ((names + 8 * i) as *const u64).read_unaligned();
+                    if thunk == 0 {
+                        break;
+                    }
+                    if thunk & (1 << 63) == 0 && std::ffi::CStr::from_ptr((base + thunk as usize + 2) as *const std::ffi::c_char).to_bytes() == function.as_bytes() {
+                        return Some((slots + 8 * i) as *mut usize);
+                    }
+                }
+            }
+            desc += 32;
+        }
+        None
+    }
+}
+
+/// Whether `at` is inside the module at `base`.
+unsafe fn inside(base: usize, at: usize) -> bool {
+    // SAFETY: a mapped module's headers.
+    let size = unsafe { ((base + ((base + 0x3C) as *const u32).read_unaligned() as usize + 24 + 56) as *const u32).read_unaligned() } as usize;
+    (base..base + size).contains(&at)
+}
+
 /// Puts `detour` in the import slot of `function` from `dll` of the module at `base`; what was
 /// there before is in `keep` before the slot changes (a call on another thread may reach the detour
 /// at once, and it calls on through `keep`). `None` if the module does not import it by name.
@@ -208,25 +282,7 @@ unsafe fn patch_import(base: usize, dll: &str, function: &str, detour: usize, ke
                     if thunk & (1 << 63) == 0 {
                         let f = std::ffi::CStr::from_ptr((base + thunk as usize + 2) as *const std::ffi::c_char);
                         if f.to_bytes() == function.as_bytes() {
-                            let slot = (base + slots + 8 * i) as *mut usize;
-                            let mut old: PAGE_PROTECTION_FLAGS = 0;
-                            if VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old) == 0 {
-                                return None;
-                            }
-                            // Another mod may write the slot at the same moment: what was there is
-                            // kept first, and the slot changed only if it still holds that.
-                            let at = AtomicUsize::from_ptr(slot);
-                            let mut before = at.load(Ordering::Acquire);
-                            loop {
-                                keep.store(before, Ordering::Release);
-                                match at.compare_exchange(before, detour, Ordering::AcqRel, Ordering::Acquire) {
-                                    Ok(_) => break,
-                                    Err(now) => before = now,
-                                }
-                            }
-                            let mut was = 0;
-                            VirtualProtect(slot.cast(), 8, old, &mut was);
-                            return Some(before);
+                            return swap_slot((base + slots + 8 * i) as *mut usize, detour, keep);
                         }
                     }
                     i += 1;
@@ -259,8 +315,38 @@ pub fn start() {
         };
         put("user32.dll", "GetAsyncKeyState", get_async_key_state as *const () as usize, &GET_ASYNC);
         put("user32.dll", "GetRawInputData", get_raw_input_data as *const () as usize, &GET_RAW);
-        put("xinput1_4.dll", "XInputGetState", xinput_get_state as *const () as usize, &XINPUT_GET);
+        // SAFETY: as above.
+        if let Some(slot) = unsafe { delay_slot(exe, "xinput1_4.dll", "XInputGetState") } {
+            crate::log!("input: {name} finds XInputGetState at its first use of it: DriveHUD waits for that");
+            XINPUT_LATE.store(slot as usize, Ordering::Release);
+        } else {
+            put("xinput1_4.dll", "XInputGetState", xinput_get_state as *const () as usize, &XINPUT_GET);
+        }
     });
+}
+
+/// The port's delay-import slot of `XInputGetState` while it is still to be changed (larp-more-better;
+/// changed before the port's first call, the port's own code would write over it).
+static XINPUT_LATE: AtomicUsize = AtomicUsize::new(0);
+
+/// Puts DriveHUD's function in that slot once the port has filled it. Called at each poll.
+pub fn hook_xinput_late() {
+    let slot = XINPUT_LATE.load(Ordering::Acquire);
+    if slot == 0 {
+        return;
+    }
+    // SAFETY: a slot of our own process's executable (`delay_slot`).
+    unsafe {
+        let exe = GetModuleHandleW(std::ptr::null()) as usize;
+        if inside(exe, (*(slot as *const AtomicUsize)).load(Ordering::Acquire)) {
+            return;
+        }
+        XINPUT_LATE.store(0, Ordering::Release);
+        match swap_slot(slot as *mut usize, xinput_get_state as *const () as usize, &XINPUT_GET) {
+            Some(_) => crate::log!("input: XInputGetState goes through DriveHUD"),
+            None => crate::log!("input: XInputGetState's slot could not be changed"),
+        }
+    }
 }
 
 /// Hooks SDL's two read functions once SDL3.dll is loaded (vodka loads it when the game first asks
@@ -318,6 +404,12 @@ pub fn keys() -> Vec<u8> {
     (0x08..=0xFE_u8).filter(|vk| !(0x10..=0x12).contains(vk)).filter(|&vk| below_key(i32::from(vk)) < 0).collect()
 }
 
+/// Whether SDL answered that less than 60 ms ago (0: it never did, also in the first moments).
+fn lately(at: &AtomicU64, now: u64) -> bool {
+    let at = at.load(Ordering::Relaxed);
+    at != 0 && now.saturating_sub(at) < 60
+}
+
 /// The pads' buttons held now (XInput's bits, all pads together) and the left stick's up-down
 /// (-1 to 1, up positive) of the one pushed furthest.
 pub fn pad() -> (u32, f32) {
@@ -337,11 +429,11 @@ pub fn pad() -> (u32, f32) {
     // What SDL answered vodka in the last 60 ms (a DualSense, which XInput does not list).
     let now = ms();
     for (i, at) in SDL_HELD_AT.iter().enumerate() {
-        if i < SDL_BUTTONS.len() && now.saturating_sub(at.load(Ordering::Relaxed)) < 60 {
+        if i < SDL_BUTTONS.len() && lately(at, now) {
             buttons |= SDL_BUTTONS[i];
         }
     }
-    if now.saturating_sub(SDL_LEFT_Y_AT.load(Ordering::Relaxed)) < 60 {
+    if lately(&SDL_LEFT_Y_AT, now) {
         let sy = SDL_LEFT_Y.load(Ordering::Relaxed);
         if sy.abs() > y.abs() {
             y = sy;
@@ -354,8 +446,18 @@ pub fn pad() -> (u32, f32) {
 mod tests {
     use super::*;
 
+    /// What is kept is one for the whole program: one test at a time.
+    static KEEPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn nothing_is_held_in_the_first_moments() {
+        assert!(!lately(&AtomicU64::new(0), 0) && !lately(&AtomicU64::new(0), 30));
+        assert!(lately(&AtomicU64::new(1), 30) && !lately(&AtomicU64::new(1), 61));
+    }
+
     #[test]
     fn kept_keys_are_kept() {
+        let _one = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
         keep(false, &[b'1', 0x72, 0xFE], 0);
         assert!(key_kept(i32::from(b'1')) && key_kept(0x72) && key_kept(0xFE));
         assert!(!key_kept(i32::from(b'2')) && !key_kept(0x71));
@@ -363,6 +465,95 @@ mod tests {
         assert!(key_kept(0x41));
         keep(false, &[], 0);
         assert!(!key_kept(0x41));
+    }
+
+    /// A made-up pad: A, B and d-pad down held, the left stick up.
+    unsafe extern "system" fn made_up_pad(slot: u32, state: *mut XINPUT_STATE) -> u32 {
+        if slot != 0 {
+            return 1167;
+        }
+        // SAFETY: the test's own.
+        unsafe {
+            (*state).Gamepad.wButtons = (A | B | DPAD_DOWN) as u16;
+            (*state).Gamepad.sThumbLY = 32767;
+        }
+        0
+    }
+    unsafe extern "C" fn made_up_button(_: *mut c_void, button: i32) -> bool {
+        button == 1 || button == 12
+    }
+    unsafe extern "C" fn made_up_axis(_: *mut c_void, axis: i32) -> i16 {
+        if axis == 1 { -32768 } else { 0 }
+    }
+
+    #[test]
+    fn a_pad_is_kept_from_the_game_and_read_all_the_same() {
+        let _one = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
+        XINPUT_GET.store(made_up_pad as *const () as usize, Ordering::Release);
+        SDL_BUTTON.store(made_up_button as *const () as usize, Ordering::Release);
+        SDL_AXIS.store(made_up_axis as *const () as usize, Ordering::Release);
+        let game = |slot| {
+            // SAFETY: plain data; the detours call the functions above.
+            let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
+            let r = unsafe { xinput_get_state(slot, &mut s) };
+            (r, u32::from(s.Gamepad.wButtons), s.Gamepad.sThumbLY)
+        };
+        let null = std::ptr::null_mut();
+        // The menu closed: all of it reaches the game.
+        keep(false, &[], 0);
+        assert_eq!(game(0), (0, A | B | DPAD_DOWN, 32767));
+        assert_eq!(game(1).0, 1167, "no pad there");
+        // SAFETY: the detours take any pointer here.
+        unsafe {
+            assert!(sdl_button(null, 1) && sdl_button(null, 12) && !sdl_button(null, 0) && !sdl_button(null, 99));
+            assert_eq!(sdl_axis(null, 1), -32768);
+        }
+        // One button kept: only that one.
+        keep(false, &[], DPAD_DOWN);
+        assert_eq!(game(0), (0, A | B, 32767));
+        assert!(unsafe { sdl_button(null, 1) && !sdl_button(null, 12) });
+        // The menu open: a pad at rest, and DriveHUD reads what is held.
+        keep(true, &[], 0);
+        assert_eq!(game(0), (0, 0, 0));
+        assert!(unsafe { !sdl_button(null, 1) && !sdl_button(null, 12) && sdl_axis(null, 1) == 0 });
+        let (buttons, up) = pad();
+        assert!(buttons & (B | DPAD_DOWN) == B | DPAD_DOWN && up == 1.0, "{buttons:#x} {up}");
+        keep(false, &[], 0);
+    }
+
+    /// A made-up module: its delay imports have `XInputGetState` second.
+    #[test]
+    fn a_late_import_is_found_and_waited_for() {
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut p = Box::new(Page([0; 4096]));
+        let mut put = |at: usize, b: &[u8]| p.0[at..at + b.len()].copy_from_slice(b);
+        put(0, &0x5A4Du16.to_le_bytes());
+        put(0x3C, &0x80u32.to_le_bytes());
+        put(0x80, &0x4550u32.to_le_bytes());
+        put(0x80 + 24 + 56, &4096u32.to_le_bytes());
+        put(0x80 + 24 + 0x70 + 13 * 8, &0x400u32.to_le_bytes());
+        for (i, v) in [1u32, 0x500, 0, 0x600, 0x700].iter().enumerate() {
+            put(0x400 + 4 * i, &v.to_le_bytes());
+        }
+        put(0x500, b"XINPUT1_4.dll\0");
+        put(0x700, &0x800u64.to_le_bytes());
+        put(0x708, &0x820u64.to_le_bytes());
+        put(0x802, b"XInputSetState\0");
+        put(0x822, b"XInputGetState\0");
+        let base = p.0.as_ptr() as usize;
+        // SAFETY: the page above is laid out as a module's.
+        unsafe {
+            assert_eq!(delay_slot(base, "xinput1_4.dll", "XInputGetState"), Some((base + 0x608) as *mut usize));
+            assert_eq!(delay_slot(base, "xinput1_4.dll", "XInputEnable"), None);
+            assert_eq!(delay_slot(base, "user32.dll", "XInputGetState"), None);
+            assert!(inside(base, base + 0x900) && !inside(base, base + 4096) && !inside(base, 0x1234));
+            let kept = AtomicUsize::new(0);
+            let slot = (base + 0x608) as *mut usize;
+            *slot = 0x7777;
+            assert_eq!(swap_slot(slot, 0x1234, &kept), Some(0x7777));
+            assert_eq!((*slot, kept.load(Ordering::Relaxed)), (0x1234, 0x7777));
+        }
     }
 
     #[test]

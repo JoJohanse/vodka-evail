@@ -182,8 +182,63 @@ fn shift_light(l: &mut Layer, g: &Gauge, at: (f32, f32), k: f32) {
     l.circle(at, 4.8 * k, if on { RED } else { INK }, if on { 1.0 } else { 0.16 });
 }
 
+/// Whether the vehicle has any of the small meters; a strip under the dials then holds them.
+fn metered(g: &Gauge) -> bool {
+    g.fuel.is_some() || g.engine.is_some() || g.nitrous.is_some()
+}
+
+/// The strip's height, and its middle from the plate's lower edge.
+const STRIP: f32 = 30.0;
+const STRIP_MID: f32 = 22.0;
+/// The nitrous's colour, and its light while it is on.
+const NITROUS: Col = rgb(84, 168, 255);
+const BOOST: Col = rgb(168, 232, 255);
+
+/// A small meter from `x0` to `x1`: its icon, then slanted segments filled to `percent` in `c`.
+fn meter(l: &mut Layer, k: f32, name: &str, (x0, x1): (f32, f32), y: f32, percent: u8, icon_c: Col, c: Col) {
+    let s = 19.0 * k;
+    icon(l, name, (x0 + s / 2.0, y), s, icon_c);
+    let (from, half, skew, gap) = (x0 + s + 9.0 * k, 4.5 * k, 3.0 * k, 2.5 * k);
+    let n = (((x1 - from) / (11.0 * k)).round() as i32).max(4);
+    let sw = (x1 - from - skew - gap * (n - 1) as f32) / n as f32;
+    let lit = f32::from(percent.min(100)) / 100.0 * n as f32;
+    for i in 0..n {
+        let x = from + i as f32 * (sw + gap);
+        let pts = [(x + skew, y - half), (x + sw + skew, y - half), (x + sw, y + half), (x, y + half)];
+        let on = (lit - i as f32).clamp(0.0, 1.0);
+        if on < 1.0 {
+            l.poly(&pts, INK, 0.14 * (1.0 - on));
+        }
+        if on > 0.0 {
+            l.poly(&pts, c, 0.95 * on);
+        }
+    }
+}
+
+/// The petrol, the nitrous and the engine in their places (`None`: no room for it) at the height
+/// `y`. Light while all is well, amber when it runs low, red when it is nearly gone.
+fn meters(l: &mut Layer, g: &Gauge, k: f32, y: f32, fuel: (f32, f32), nitrous: (f32, f32), engine: (f32, f32)) {
+    let state = |v: u8, amber: u8, red: u8| if v <= red { RED } else if v <= amber { AMBER } else { INK };
+    if let Some(v) = g.fuel {
+        let c = state(v, 25, 10);
+        meter(l, k, "fuel", fuel, y, v, c, c);
+    }
+    if let Some(v) = g.nitrous {
+        let c = if g.boosting { BOOST } else { NITROUS };
+        if g.boosting {
+            l.circle((nitrous.0 + 9.5 * k, y), 15.0 * k, NITROUS, 0.4);
+        }
+        meter(l, k, "nitrous", nitrous, y, v, if v == 0 { INK_SOFT } else { c }, c);
+    }
+    if let Some(v) = g.engine {
+        // It smokes from 40 % down and burns at none.
+        let c = state(v, 60, 35);
+        meter(l, k, "motor", engine, y, v, c, c);
+    }
+}
+
 fn dashboard(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Option<Layer> {
-    let (mut l, mut pen) = plated(g, 520.0, 238.0, k, tag, a, on);
+    let (mut l, mut pen) = plated(g, 520.0, if metered(g) { 238.0 + STRIP } else { 238.0 }, k, tag, a, on);
     let mid = l.w as f32 / 2.0;
     let r = 92.0 * k;
     let (speed, top) = (in_unit(g, g.kmh), in_unit(g, g.top_kmh));
@@ -208,6 +263,9 @@ fn dashboard(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Op
         let at = (mid + (i % 3) as f32 * 30.0 * k - 30.0 * k, (171.0 + (i / 3) as f32 * 31.0) * k);
         lamp(&mut l, g, name, *bit, at, 22.0 * k);
     }
+    // Under each dial its own: the petrol, the engine; the nitrous between them.
+    let (w, y) = (l.w as f32, l.h as f32 - STRIP_MID * k);
+    meters(&mut l, g, k, y, (24.0 * k, 196.0 * k), (mid - 48.0 * k, mid + 48.0 * k), (w - 196.0 * k, w - 24.0 * k));
     Some(l)
 }
 
@@ -259,7 +317,7 @@ fn gear_badge(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, at: (f32, f32), s
 
 /// A motorcycle's dashboard: one large rev counter with the speed in it.
 fn rev_counter(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Option<Layer> {
-    let (mut l, mut pen) = plated(g, 300.0, 262.0, k, tag, a, on);
+    let (mut l, mut pen) = plated(g, 300.0, if metered(g) { 262.0 + STRIP } else { 262.0 }, k, tag, a, on);
     let mid = l.w as f32 / 2.0;
     let d = rev_dial(g, (mid, 146.0 * k), 106.0 * k);
     dial(&mut l, &mut pen, k, &d, a, b);
@@ -274,6 +332,12 @@ fn rev_counter(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> 
     let right = l.w as f32 - 26.0 * k;
     lamp(&mut l, g, "highbeam", 1, (26.0 * k, 238.0 * k), 22.0 * k);
     lamp(&mut l, g, "hazard", HAZARD, (right, 238.0 * k), 22.0 * k);
+    let (w, y) = (l.w as f32, l.h as f32 - STRIP_MID * k);
+    if g.nitrous.is_some() {
+        meters(&mut l, g, k, y, (16.0 * k, 98.0 * k), (109.0 * k, 191.0 * k), (w - 98.0 * k, w - 16.0 * k));
+    } else {
+        meters(&mut l, g, k, y, (18.0 * k, 142.0 * k), (0.0, 0.0), (w - 142.0 * k, w - 18.0 * k));
+    }
     Some(l)
 }
 

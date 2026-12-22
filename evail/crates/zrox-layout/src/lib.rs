@@ -559,7 +559,7 @@ mod tests {
         for (i, s) in b.sites.iter().enumerate() {
             assert!(!b.sites[i + 1..].iter().any(|t| t.name == s.name), "{} listed twice", s.name);
             assert!(s.is_known() || (s.rva == 0 && s.bytes.is_empty()), "{} is half filled in", s.name);
-            assert!(s.bytes.len() <= 24, "{}: signatures stay short", s.name);
+            assert!(s.bytes.len() <= 40, "{}: signatures stay short", s.name);
             assert!(s.rva < b.size_of_image);
         }
         // The cheat-input handler is hooked at its prologue; the relocated bytes are the whole

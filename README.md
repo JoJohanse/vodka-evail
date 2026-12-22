@@ -5,8 +5,8 @@
 **Evail's DriveHUD** is a speedometer and GPS HUD mod for GTA VI on PC:
 a speedometer in four styles, your GPS route next to it and out in the world, a key panel for the
 vehicle's functions and a small settings menu of its own (F3). It is a mod for
-[vodka](https://github.com/skuza-oss/vodka): one file, `drivehud.dll`, in vodka's `mods` folder.
-Since v2.0.0 it no longer replaces `vodka.exe`, so it works beside other mods and goes on working after a vodka update.
+[vodka](https://github.com/skuza-oss/vodka) and [larp-more-better](https://github.com/larp-more-better/larp-more-better): one file, `drivehud.dll`, in the `mods` folder.
+It replaces none of their files, so it works beside other mods and goes on working after an update.
 
 It is not a mod menu: no spawning and no cheats, only what you see while driving and the vehicle's own functions.
 
@@ -31,6 +31,9 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 - **Four styles**: *Standard* (a dial), *Minimal* (the numbers and the lamps that are on),
   *Dashboard* (two round dials, speed and RPM, with the lamps between them) and *Windshield* (no box,
   only light on the glass).
+- **Petrol, engine and nitrous** in the *Dashboard* style: how much is left in the tank, how whole the
+  engine is, and the nitrous when the car has it. A meter turns amber and then red when it runs low, and
+  the nitrous lights up while you use it.
 - **Your GPS route**, in the colour it has on the map:
   - *Route in HUD* (on from the start): the next turn, how far it is, and how far is left to the goal.
   - *Route in world* (off from the start): a row of big arrows at every turn, as in the game's
@@ -46,7 +49,7 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 - **Readable in races and phone calls**: while a race shows its lap, place and time in the lower right
   corner, or a call shows its card there, the speedometer stands whole right above them, and goes back
   down after it.
-- **Hidden in cutscenes**, with the key panel, and back when the cutscene is over.
+- **Hidden in cutscenes**, on the full map and while the screen is black, with the key panel.
 - **Hidden in first person**, where the vehicle has a dashboard of its own. You can turn this off.
 - **Clean screen**: hides everything the mod draws, for pictures and video. Give it your own key with Tab.
 - **km/h or mph**.
@@ -81,29 +84,49 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 ## Before you start
 
-- **vodka** with the game's **build 1.0.2.1**. DriveHUD is tested with vodka v0.8.1 (as plain vodka maps the game, and with the game at its own base address) and v0.9.0-rc.4, and with **larp-more-better** v0.8.1. Other forks that load mods from a `mods` folder should work too, but are not tested.
+- **vodka** or **larp-more-better**, with the game's **build 1.0.2.1**. Tested with vodka v0.8.1 and v0.9.0-rc.4 and larp-more-better v0.8.1. Other forks that load mods from a `mods` folder should work too, but are not tested.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository or the download: DriveHUD reads the game in memory while it runs. If the game is another build, DriveHUD stays out and says so in `mods\DriveHUD.log`.
-- **Other mods**: DriveHUD works beside the other mods in the `mods` folder. It is tested together with ViceHook and its plugins.
+
+## Mods it is tested with
+
+DriveHUD works beside the other mods in the `mods` folder. These have been run together with it, all at the same time, in vodka v0.9.0-rc.4 and larp-more-better v0.8.1:
+
+| Mod | Version | Good to know |
+|---|---|---|
+| [ViceHook](https://github.com/0x000NULL/vicehook) | 0.28.1 | |
+| [Kerosene](https://github.com/ACDevkit/Kerosene) | 0.14.2 | Its *Clean Recording Mode* is on F3 from the start, as DriveHUD's menu is: change one of the two keys. |
+| [x3GPS](https://github.com/Alexr03/x3GPS) | 0.3.1 | The two share the work, see below. |
+| [VI-CopBlips](https://github.com/IkBrian/VI-CopBlips) | 1.1.0 | |
+| [Real Car Logos](https://github.com/robin00795/gta6-real-car-logos) | 1.6 | |
+
+Another mod that is not here will most likely work too, it has just not been tried. Does one of them not get along with DriveHUD? [Tell me](https://github.com/evaildev/vodka-evail/issues/new/choose).
+
+**With x3GPS**: DriveHUD's *Route in HUD* follows the route x3GPS finds. When x3GPS shows its own arrows on the road (`arrows = 1` in `x3gps.ini`), they lead to the mark you set on the map, and DriveHUD's *Route in world* adds the pin at the goal and the arrows for the game's own routes, such as missions. There is never a double set of arrows.
 
 ## Download (no building)
 
-1. Install vodka the normal way from [its releases](https://github.com/skuza-oss/vodka/releases), and check that the game runs.
+1. Install [vodka](https://github.com/skuza-oss/vodka/releases) or [larp-more-better](https://github.com/larp-more-better/larp-more-better/releases) the normal way, and check that the game runs.
 2. Download the zip from this repository's [Releases](https://github.com/evaildev/vodka-evail/releases) and unzip it to a folder.
-3. Double-click **`install.cmd`**. It finds your vodka folder, or asks for it, and puts `drivehud.dll` in its `mods` folder. `vodka.exe` is not changed.
-4. Start vodka as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
+3. Double-click **`install.cmd`**. It finds vodka and larp-more-better, or asks for the folder, and puts `drivehud.dll` in the `mods` folder there. Nothing else is changed.
+4. Start the game as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
 
-**By hand**: copy `files\drivehud.dll` into the `mods` folder beside your `vodka.exe` (make the folder if it is not there). That is all. In **larp-more-better** that is `bin\mods` in its folder (`install.cmd` looks for vodka only).
+**By hand**: copy `files\drivehud.dll` into the `mods` folder (make it if it is not there). For **vodka** that is beside `vodka.exe`, for **larp-more-better** beside `larp-launcher.exe`. That is all.
 
-**To turn it off**, use the vodka launcher's **Mods** tab. **To remove it**, double-click **`uninstall.cmd`**, or delete `drivehud.dll`, the `drivehud` folder and `DriveHUD.log` from the `mods` folder.
+**To turn it off**, use the launcher's **Mods** tab. **To remove it**, double-click **`uninstall.cmd`**, or delete `drivehud.dll`, the `drivehud` folder and `DriveHUD.log` from the `mods` folder.
 
-`install.cmd` and `uninstall.cmd` need no administrator rights and change only your vodka folder. They start [`setup.ps1`](install/setup.ps1), which you can read first. The download's `drivehud.dll` is built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
+`install.cmd` and `uninstall.cmd` need no administrator rights and change only the folder of vodka or larp-more-better. They start [`setup.ps1`](install/setup.ps1), which you can read first. The download's `drivehud.dll` is built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
 
 ## Updating
 
 - **From DriveHUD 1.x or Evail Speedometer** (which replaced `vodka.exe`): run `install.cmd` from the new download. It puts vodka's own `vodka.exe` back (from `vodka.exe.original`) and deletes `evail.bin`, which is not needed any more. Your settings and keys are kept.
 - **A new DriveHUD**: run `install.cmd` again, or replace `drivehud.dll` in the `mods` folder.
-- **A new vodka**: nothing to do. DriveHUD stays in the `mods` folder and goes on working, as long as the game is the same build.
+- **A new vodka or larp-more-better**: nothing to do. DriveHUD stays in the `mods` folder and goes on working, as long as the game is the same build.
+- **A new build of the game** needs a new DriveHUD. Until then DriveHUD stays out, the game runs as if it were not there, and a short note on the screen says so.
+
+## If something does not work
+
+DriveHUD writes what it does in **`DriveHUD.log`**, in the `mods` folder. [Open an issue](https://github.com/evaildev/vodka-evail/issues/new/choose) and drag that file into the form: it answers most questions by itself. Take the file before you start the game again, since every start makes a new one.
 
 ## Build it yourself
 
@@ -113,12 +136,12 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
    .\build.ps1
    ```
    It builds the DriveHUD mod (`evail\`) and `drivehud.dll` (`drivehud\`), which carries it. It takes a few minutes.
-3. Copy `out\drivehud.dll` into the `mods` folder beside your `vodka.exe`.
-4. Start vodka as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
+3. Copy `out\drivehud.dll` into the `mods` folder.
+4. Start the game as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
 
 ## How it works
 
-When vodka starts, it loads `drivehud.dll` with its other mods. DriveHUD waits for the game, checks that it is build 1.0.2.1 by looking at the game's code in memory (it knows what vodka's own loader and other mods change there, and stays out if anything else is different), and links its mod (`zrox_speedometer.dll`, written to `mods\drivehud\`) into the game. The HUD is drawn on the game's own Direct3D 12 frames, under the game's interface where it can be.
+When vodka or larp-more-better starts, it loads `drivehud.dll` with its other mods. DriveHUD waits for the game, checks that it is build 1.0.2.1 by looking at the game's code in memory (it knows what the port's own loader and other mods change there, and stays out if anything else is different), and links its mod (`zrox_speedometer.dll`, written to `mods\drivehud\`) into the game. The HUD is drawn on the game's own Direct3D 12 frames, under the game's interface where it can be.
 
 ## Keys in the menu
 
@@ -139,9 +162,12 @@ is open, the game gets neither the keyboard nor the controller.
 
 ## Known limits
 
-- When the game renders its interface straight into a **4K (2160p) picture**, the speedometer cannot
-  see what the game shows there: it stays as it is, on top of the game's choices, a race's lap and
-  time and a call's card, and hides while the vehicle menu is held open.
+- In a **4K (2160p) picture** the game draws its interface together with the picture, so the speedometer
+  cannot see what the game shows in that corner. There it stands a little higher from the start, so that
+  the game's choices and a call's card have room below it, and hides while the vehicle menu is held open.
+  A race's lap and time can still end up behind it.
+- **Not tried yet**: AMD and Intel graphics cards, HDR, and controllers. They should work. If you have one
+  of them, please tell how it goes.
 
 ## Credits
 

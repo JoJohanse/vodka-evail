@@ -39,6 +39,12 @@ pub fn vehicle_top_speed(g: &Game<'_>, veh: ScriptHandle) -> Option<f32> {
     entity_to_f32(g, 0x6EAD_60F4_01AD_0CBB, veh, None).filter(|v| *v > 1.0 && *v < 400.0) // GET_VEHICLE_ESTIMATED_MAX_SPEED
 }
 
+/// Whether the screen is black (2026-12-22): between two places, or before the game shows.
+pub fn faded_out(g: &Game<'_>) -> bool {
+    // SAFETY: IS_SCREEN_FADED_OUT takes nothing and answers a bool.
+    unsafe { g.call_by_hash(0x20D0_07B8_0AB8_D37F, &Args::new(), 1) }.is_some_and(|r| r.u64() & 0xFF != 0)
+}
+
 /// The speedometer (2026-12-14): metres from the entity down to the ground below it.
 pub fn height_above_ground(g: &Game<'_>, e: ScriptHandle) -> Option<f32> {
     entity_to_f32(g, 0x5F70_9C16_F2C4_A451, e, Some(true)) // GET_ENTITY_HEIGHT_ABOVE_GROUND
@@ -102,6 +108,11 @@ pub fn set_doors_locked(g: &Game<'_>, veh: ScriptHandle, locked: bool) -> Result
     let mut a = Args::new();
     a.handle(veh).i32(if locked { 2 } else { 1 });
     call(g, 0xF8A2_AA26_6908_7595, &a)
+}
+
+/// How whole the engine is, 0 to 1 (GET_VEHICLE_ENGINE_HEALTH: 1 less the damage of the engine's parts).
+pub fn engine_health(g: &Game<'_>, veh: ScriptHandle) -> Option<f32> {
+    entity_to_f32(g, 0xBC4D_DF7E_6F24_0053, veh, None).filter(|v| (-10.0..=1.01).contains(v)).map(|v| v.clamp(0.0, 1.0))
 }
 
 /// The doors' lock status, 2 and up locked (GET_VEHICLE_DOOR_LOCK_STATUS).

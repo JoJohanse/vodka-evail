@@ -46,6 +46,9 @@ pub static PATCHING: Mutex<()> = Mutex::new(());
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// How [`attach`]'s error begins when the game is another build than the one DriveHUD knows.
+pub const UNKNOWN_BUILD: &str = "unsupported game build";
+
 /// The game, with DriveHUD's mod running in it.
 #[derive(Debug)]
 pub struct Attached {

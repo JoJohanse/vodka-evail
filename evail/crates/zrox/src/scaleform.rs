@@ -82,6 +82,11 @@ impl Game<'_> {
         ui::game_movies()
     }
 
+    /// Whether the game shows its full map now (from the pause menu or the map key).
+    pub fn full_map_shown(&self) -> bool {
+        ui::game_movie_shown(c"map_scripted_movie")
+    }
+
     /// Takes one of the game's movies off the screen, as the game does when it hides that part of
     /// its UI. The game may show it again by itself (when that part of its UI comes back).
     pub fn hide_game_movie(&self, movie: &GameMovie) {

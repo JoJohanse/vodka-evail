@@ -1,0 +1,70 @@
+name: Something does not work
+description: DriveHUD does not start, looks wrong, or the game crashes or runs slower with it.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling. The log answers most questions by itself, so please add it.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens?
+      description: What you see, and what you were doing when it started. A picture or a short video helps a lot.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: DriveHUD.log
+      description: |
+        Drag the file `DriveHUD.log` into this box. It is in the `mods` folder, beside `drivehud.dll`.
+        Close the game first, and take the file before you start the game again.
+        Not there? Look in `%LOCALAPPDATA%\DriveHUD`. If there is no log at all, write that: DriveHUD was then never loaded.
+      placeholder: Drag DriveHUD.log here
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DriveHUD version
+      placeholder: v2.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: port
+    attributes:
+      label: What do you play with?
+      options:
+        - vodka
+        - larp-more-better
+        - Another one (write which below)
+    validations:
+      required: true
+  - type: input
+    id: port-version
+    attributes:
+      label: Its version
+      placeholder: v0.9.0-rc.4
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Graphics card and screen
+      description: The card, the resolution, and HDR if it is on.
+      placeholder: RTX 5070, 2560x1440, no HDR
+    validations:
+      required: true
+  - type: textarea
+    id: others
+    attributes:
+      label: Other mods and overlays
+      description: What else is in the `mods` folder, and things like ReShade, Special K, RivaTuner or the Steam overlay.
+      placeholder: ViceHook, Kerosene, ReShade 6.8.0
+  - type: checkboxes
+    id: alone
+    attributes:
+      label: One quick try
+      options:
+        - label: It also happens with only `drivehud.dll` in the `mods` folder. (Leave this empty if you have not tried.)
