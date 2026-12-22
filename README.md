@@ -12,6 +12,8 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 ![Four styles](images/gallery-7-styles.jpg)
 
+![Petrol, nitrous and engine meters](images/gallery-8-meters.jpg)
+
 ![Looks like the minimap, by day and by night](images/gallery-1-speedometer.jpg)
 
 ![Your GPS route, out in the world](images/gallery-6-route.jpg)
