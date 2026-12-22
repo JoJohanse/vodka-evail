@@ -86,13 +86,13 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 ## Before you start
 
-- **vodka** or **larp-more-better**, with the game's **build 1.0.2.1**. Tested with vodka v0.8.1 and v0.9.0-rc.4 and larp-more-better v0.8.1. Other forks that load mods from a `mods` folder should work too, but are not tested.
+- **vodka** or **larp-more-better**, with the game's **build 1.0.2.1**. Tested with vodka v0.8.1 and v0.9.0 and larp-more-better v0.8.1. Other forks that load mods from a `mods` folder should work too, but are not tested.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository or the download: DriveHUD reads the game in memory while it runs. If the game is another build, DriveHUD stays out and says so in `mods\DriveHUD.log`.
 
 ## Mods it is tested with
 
-DriveHUD works beside the other mods in the `mods` folder. These have been run together with it, all at the same time, in vodka v0.9.0-rc.4 and larp-more-better v0.8.1:
+DriveHUD works beside the other mods in the `mods` folder. These have been run together with it, all at the same time, in vodka v0.9.0 and larp-more-better v0.8.1:
 
 | Mod | Version | Good to know |
 |---|---|---|

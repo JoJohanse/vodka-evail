@@ -397,6 +397,114 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
 }
 
 //-------------------------------------------------------------------------
+// DriveHUD's change to MinHook (2026-12-22). Freeze() halts every other thread. When another mod's
+// MinHook does the same at the same moment, each halts the other and the whole process stands
+// still for ever (seen with ViceHook while the game started). So one hook is turned on without
+// halting anything: its jump is stored in one indivisible write, and only while the target still
+// has the bytes its trampoline was made from.
+
+// The target has other bytes than when its trampoline was made: make the hook again.
+#define MH_ERROR_CHANGED ((MH_STATUS)100)
+
+#define STORE_DONE    0
+#define STORE_CHANGED 1
+#define STORE_SPLIT   2     // The bytes do not lie within one indivisible write.
+
+static UINT StoreBytes(LPBYTE pAt, const BYTE *pSeen, const BYTE *pNew, SIZE_T size)
+{
+    SIZE_T off = (ULONG_PTR)pAt & 7;
+    if (off + size <= 8)
+    {
+        volatile LONG64 *p = (volatile LONG64 *)(pAt - off);
+        for (;;)
+        {
+            LONG64 old = *p;
+            LONG64 now = old;
+            if (memcmp((LPBYTE)&old + off, pSeen, size) != 0)
+                return STORE_CHANGED;
+            memcpy((LPBYTE)&now + off, pNew, size);
+            if (InterlockedCompareExchange64(p, now, old) == old)
+                return STORE_DONE;
+        }
+    }
+
+    off = (ULONG_PTR)pAt & 15;
+    if (off + size <= 16)
+    {
+        volatile LONG64 *p = (volatile LONG64 *)(pAt - off);
+        for (;;)
+        {
+            DECLSPEC_ALIGN(16) LONG64 old[2];
+            LONG64 now[2];
+            old[0] = p[0];
+            old[1] = p[1];
+            memcpy(now, old, sizeof(now));
+            if (memcmp((LPBYTE)old + off, pSeen, size) != 0)
+                return STORE_CHANGED;
+            memcpy((LPBYTE)now + off, pNew, size);
+            if (InterlockedCompareExchange128(p, now[1], now[0], old))
+                return STORE_DONE;
+        }
+    }
+
+    return STORE_SPLIT;
+}
+
+// STORE_SPLIT leaves the hook off, for the way that halts the threads.
+static UINT EnableHookLive(UINT pos, MH_STATUS *pStatus)
+{
+    PHOOK_ENTRY pHook = &g_hooks.pItems[pos];
+    LPBYTE pPatchTarget = (LPBYTE)pHook->pTarget;
+    SIZE_T patchSize    = sizeof(JMP_REL);
+    DWORD  oldProtect;
+    UINT   stored;
+    JMP_REL jmp;
+
+    if (pHook->patchAbove)
+    {
+        pPatchTarget -= sizeof(JMP_REL);
+        patchSize    += sizeof(JMP_REL_SHORT);
+    }
+
+    if (!VirtualProtect(pPatchTarget, patchSize, PAGE_EXECUTE_READWRITE, &oldProtect))
+    {
+        *pStatus = MH_ERROR_MEMORY_PROTECT;
+        return STORE_CHANGED;
+    }
+
+    jmp.opcode  = 0xE9;
+    jmp.operand = (UINT32)((LPBYTE)pHook->pDetour - (pPatchTarget + sizeof(JMP_REL)));
+    stored = StoreBytes(pPatchTarget, pHook->backup, (const BYTE *)&jmp, sizeof(jmp));
+
+    // The jump lies in the padding above the function: nothing goes there before this one does.
+    if (stored == STORE_DONE && pHook->patchAbove)
+    {
+        JMP_REL_SHORT shortJmp;
+        shortJmp.opcode  = 0xEB;
+        shortJmp.operand = (UINT8)(0 - (sizeof(JMP_REL_SHORT) + sizeof(JMP_REL)));
+        stored = StoreBytes((LPBYTE)pHook->pTarget, pHook->backup + sizeof(JMP_REL),
+            (const BYTE *)&shortJmp, sizeof(shortJmp));
+        if (stored == STORE_CHANGED)
+            memcpy(pPatchTarget, pHook->backup, sizeof(JMP_REL));
+    }
+
+    VirtualProtect(pPatchTarget, patchSize, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), pPatchTarget, patchSize);
+
+    if (stored == STORE_DONE)
+    {
+        pHook->isEnabled   = TRUE;
+        pHook->queueEnable = TRUE;
+        *pStatus = MH_OK;
+    }
+    else
+    {
+        *pStatus = MH_ERROR_CHANGED;
+    }
+    return stored;
+}
+
+//-------------------------------------------------------------------------
 static MH_STATUS EnableAllHooksLL(BOOL enable)
 {
     MH_STATUS status = MH_OK;
@@ -550,6 +658,11 @@ MH_STATUS WINAPI MH_CreateHook(LPVOID pTarget, LPVOID pDetour, LPVOID *ppOrigina
                 {
                     TRAMPOLINE ct;
 
+                    // DriveHUD: as they are before the trampoline is made from them, so that
+                    // EnableHookLive() sees any change since.
+                    BYTE first[sizeof(JMP_REL)];
+                    memcpy(first, pTarget, sizeof(first));
+
                     ct.pTarget     = pTarget;
                     ct.pDetour     = pDetour;
                     ct.pTrampoline = pBuffer;
@@ -579,11 +692,15 @@ MH_STATUS WINAPI MH_CreateHook(LPVOID pTarget, LPVOID pDetour, LPVOID *ppOrigina
                                 memcpy(
                                     pHook->backup,
                                     (LPBYTE)pTarget - sizeof(JMP_REL),
-                                    sizeof(JMP_REL) + sizeof(JMP_REL_SHORT));
+                                    sizeof(JMP_REL));
+                                memcpy(
+                                    pHook->backup + sizeof(JMP_REL),
+                                    first,
+                                    sizeof(JMP_REL_SHORT));
                             }
                             else
                             {
-                                memcpy(pHook->backup, pTarget, sizeof(JMP_REL));
+                                memcpy(pHook->backup, first, sizeof(JMP_REL));
                             }
 
                             if (ppOriginal != NULL)
@@ -693,11 +810,14 @@ static MH_STATUS EnableHook(LPVOID pTarget, BOOL enable)
             {
                 if (g_hooks.pItems[pos].isEnabled != enable)
                 {
-                    Freeze(&threads, pos, ACTION_ENABLE);
+                    if (!enable || EnableHookLive(pos, &status) == STORE_SPLIT)
+                    {
+                        Freeze(&threads, pos, enable ? ACTION_ENABLE : ACTION_DISABLE);
 
-                    status = EnableHookLL(pos, enable);
+                        status = EnableHookLL(pos, enable);
 
-                    Unfreeze(&threads);
+                        Unfreeze(&threads);
+                    }
                 }
                 else
                 {

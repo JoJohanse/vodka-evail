@@ -24,7 +24,6 @@ pub mod page;
 mod patch;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,12 +36,6 @@ pub use page::{MAGIC, PAGE, PAGE_SIZE};
 /// How long [`attach`] waits for the game, and how often it looks.
 const WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
 const POLL: Duration = Duration::from_millis(20);
-
-/// Held while DriveHUD writes into the game's code with every other thread suspended. (MinHook
-/// suspends threads the same way for DriveHUD's hooks: those at the start are in before the game is
-/// looked for, on this same thread, and those on the first list drawn on only when there is
-/// something to draw, which is after this.)
-pub static PATCHING: Mutex<()> = Mutex::new(());
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -196,25 +189,13 @@ fn steps() -> Result<Attached, String> {
     }
     crate::log!("game: shared page made at {PAGE:#x} (version {}: DriveHUD draws)", page::HOST_DRAWS);
 
-    let written = {
-        let _one = PATCHING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        patch::install(site, &block, state, &seen, len)
-    };
-    let w = match written {
-        Ok(w) => w,
-        Err(e) => {
-            page::free();
-            block.free();
-            m.release();
-            return Err(e);
-        }
-    };
-    crate::log!(
-        "game: hook in on the pad-input job: {} thread(s) held while writing, {} moved off the changed bytes{}",
-        w.held,
-        w.moved,
-        if w.missed > 0 { format!(", {} could not be held", w.missed) } else { String::new() }
-    );
+    if let Err(e) = patch::install(site, &block, &seen, len) {
+        page::free();
+        block.free();
+        m.release();
+        return Err(e);
+    }
+    crate::log!("game: hook in on the pad-input job (no thread halted)");
 
     let a = Attached {
         base,
@@ -282,7 +263,7 @@ pub(crate) mod tests {
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
         let path = std::env::var_os("DRIVEHUD_LARP_IMAGE")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| r"cache\images\larp-image-b99f876b74d4a77f.dll".into());
+            .unwrap_or_else(|| r"C:\Games\CNF\spill-vodka\cache\images\larp-image-b99f876b74d4a77f.dll".into());
         if !path.exists() {
             println!("no larp-image copy of the game: skipped");
             return;

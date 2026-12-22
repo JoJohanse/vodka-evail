@@ -12,22 +12,20 @@
 //! (Z-ROX, an older DriveHUD) or the job's own two bytes (causeway-bank). DriveHUD then goes in
 //! front of it: its trampoline is `jmp [rip]; dq <where that jump went>`.
 //!
-//! Writing: every other thread is suspended first, and one stopped inside the 7 bytes is moved onto
-//! the same instruction in the trampoline. Nothing allocates while they are suspended (one of them
-//! may hold the heap's lock), and the 8 bytes at the job (8-aligned) are stored in one go.
+//! Writing: the 8 bytes at the job (8-aligned) are swapped in one go, and only if they still are what
+//! DriveHUD saw. No thread is halted: two mods that halt every other thread at the same moment halt
+//! each other, and the game stands still for ever (seen with ViceHook). A thread between two of the
+//! job's first four instructions in that very moment would run into the jump's middle; the job runs
+//! some 30 times a second for a few nanoseconds there, and as a rule not at all yet.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, FlushInstructionCache};
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualAlloc,
     VirtualFree, VirtualProtect,
 };
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
-    THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
-};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::mem;
 
@@ -228,206 +226,38 @@ pub fn alloc_near(target: usize, floor: usize) -> Option<usize> {
     None
 }
 
-/// What the write did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Written {
-    /// Threads held while writing.
-    pub held: usize,
-    /// Threads that could not be held (none expected).
-    pub missed: usize,
-    /// Threads moved off the changed bytes.
-    pub moved: usize,
-}
-
-/// Why a write did not happen (no text: made while threads are held).
-#[derive(Clone, Copy, Debug)]
-enum Fail {
-    Changed,
-    Protect,
-    Stuck,
-}
-
-/// Puts the hook in: the job at `site`, last seen as `seen` (classified as `state`), gets the
-/// `jmp` to the block's relay. Refused when the job changed since.
-pub fn install(site: usize, block: &Block, state: State, seen: &[u8], len: usize) -> Result<Written, String> {
+/// Puts the hook in: the job at `site`, last seen as `seen`, gets the `jmp` to the block's relay.
+/// Refused when the job changed since.
+pub fn install(site: usize, block: &Block, seen: &[u8], len: usize) -> Result<(), String> {
     let code = site_code(site, block.relay(), len).ok_or("the relay is out of reach of the job")?;
-    if seen.len() < 8 || len > 8 {
-        return Err("internal: the job's bytes are too few".into());
+    if seen.len() < 8 || len > 8 || !site.is_multiple_of(8) {
+        return Err("internal: the job's bytes do not fit one write".into());
     }
-    // The 8 bytes at the job as they will be: the jump and int3s, then the job's own byte(s).
-    let mut eight = [0u8; 8];
-    eight.copy_from_slice(&seen[..8]);
-    eight[..len].copy_from_slice(&code);
-    let frozen = Frozen::all_but_me();
-    let done = write_held(&frozen, site, block, state, seen, len, eight);
-    let (held, missed) = (frozen.threads.len(), frozen.missed);
-    drop(frozen);
-    match done {
-        Ok(moved) => Ok(Written { held, missed, moved }),
-        Err(Fail::Changed) => Err("the pad-input job changed while DriveHUD went in (another mod at the same moment?)".into()),
-        Err(Fail::Protect) => Err("the pad-input job cannot be made writable".into()),
-        Err(Fail::Stuck) => Err("a thread stood inside the other rider's jump; try again".into()),
-    }
-}
-
-/// The write itself, every other thread held: nothing here allocates.
-fn write_held(frozen: &Frozen, site: usize, block: &Block, state: State, seen: &[u8], len: usize, eight: [u8; 8]) -> Result<usize, Fail> {
+    let changed = || Err("the pad-input job changed while DriveHUD went in (another mod at the same moment?)".into());
     // SAFETY: readable (checked when classified); the image stays mapped.
-    let now = unsafe { std::slice::from_raw_parts(site as *const u8, seen.len()) };
-    if now != seen {
-        return Err(Fail::Changed);
+    if unsafe { std::slice::from_raw_parts(site as *const u8, seen.len()) } != seen {
+        return changed();
     }
+    // The 8 bytes at the job as they were, and as they will be: the jump and int3s, then the job's
+    // own byte(s).
+    let was: [u8; 8] = seen[..8].try_into().unwrap();
+    let mut eight = was;
+    eight[..len].copy_from_slice(&code);
     let mut old: PAGE_PROTECTION_FLAGS = 0;
     // SAFETY: the job's first 8 bytes.
     if unsafe { VirtualProtect(site as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-        return Err(Fail::Protect);
+        return Err("the pad-input job cannot be made writable".into());
     }
-    let mut moved = 0;
-    let mut stuck = false;
-    for &h in &frozen.threads {
-        let mut ctx = Context::control();
-        // SAFETY: a thread we hold (GetThreadContext also waits until it really stopped).
-        if unsafe { GetThreadContext(h, &mut ctx.0) } == 0 {
-            continue;
-        }
-        let rip = ctx.0.Rip as usize;
-        if !(site..site + len).contains(&rip) {
-            continue;
-        }
-        let to = match state {
-            State::Free => block.tramp() + (rip - site),
-            State::Ridden { .. } if rip == site => block.tramp(),
-            State::Ridden { .. } => {
-                stuck = true;
-                break;
-            }
-        };
-        ctx.0.Rip = to as u64;
-        // SAFETY: as above.
-        if unsafe { SetThreadContext(h, &ctx.0) } != 0 {
-            moved += 1;
-        } else {
-            stuck = true;
-            break;
-        }
-    }
-    if !stuck {
-        // SAFETY: writable now; every other thread held and out of the changed bytes.
-        unsafe {
-            if site % 8 == 0 {
-                (*(site as *const AtomicU64)).store(u64::from_le_bytes(eight), Ordering::SeqCst);
-            } else {
-                std::ptr::copy_nonoverlapping(eight.as_ptr(), site as *mut u8, len);
-            }
-        }
-    }
-    let mut was: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: writable now, 8-aligned, and only ever changed in whole.
+    let job = unsafe { &*(site as *const AtomicU64) };
+    let stored = job.compare_exchange(u64::from_le_bytes(was), u64::from_le_bytes(eight), Ordering::SeqCst, Ordering::SeqCst);
+    let mut mine: PAGE_PROTECTION_FLAGS = 0;
     // SAFETY: as above; back to what it was.
     unsafe {
-        VirtualProtect(site as *const _, 8, old, &mut was);
+        VirtualProtect(site as *const _, 8, old, &mut mine);
         FlushInstructionCache(GetCurrentProcess(), site as *const _, 8);
     }
-    if stuck { Err(Fail::Stuck) } else { Ok(moved) }
-}
-
-/// A thread's control registers, aligned as `GetThreadContext` wants.
-#[repr(C, align(16))]
-struct Context(CONTEXT);
-
-impl Context {
-    fn control() -> Self {
-        // SAFETY: plain data.
-        let mut c: Context = unsafe { std::mem::zeroed() };
-        c.0.ContextFlags = CONTEXT_CONTROL_AMD64;
-        c
-    }
-}
-
-#[repr(C)]
-struct ThreadEntry32 {
-    size: u32,
-    usage: u32,
-    thread_id: u32,
-    owner_process_id: u32,
-    base_pri: i32,
-    delta_pri: i32,
-    flags: u32,
-}
-
-const TH32CS_SNAPTHREAD: u32 = 4;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
-    fn Thread32First(snap: HANDLE, entry: *mut ThreadEntry32) -> i32;
-    fn Thread32Next(snap: HANDLE, entry: *mut ThreadEntry32) -> i32;
-    // Declared here: windows-sys has them only with its `Win32_System_Kernel` feature.
-    fn GetThreadContext(thread: HANDLE, context: *mut CONTEXT) -> i32;
-    fn SetThreadContext(thread: HANDLE, context: *const CONTEXT) -> i32;
-}
-
-/// Every other thread of the process, suspended until drop.
-struct Frozen {
-    threads: Vec<HANDLE>,
-    missed: usize,
-    /// Their numbers, kept only so that this memory is given back after they run again: one of them
-    /// may have been stopped while it held the heap's lock, and then freeing would wait for ever.
-    _ids: Vec<u32>,
-}
-
-impl Frozen {
-    fn all_but_me() -> Self {
-        let mut ids = Vec::new();
-        // SAFETY: plain Win32 calls with our own buffers.
-        unsafe {
-            let (me, pid) = (GetCurrentThreadId(), GetCurrentProcessId());
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snap != INVALID_HANDLE_VALUE {
-                let mut e: ThreadEntry32 = std::mem::zeroed();
-                e.size = size_of::<ThreadEntry32>() as u32;
-                let mut more = Thread32First(snap, &mut e) != 0;
-                while more {
-                    if e.owner_process_id == pid && e.thread_id != me {
-                        ids.push(e.thread_id);
-                    }
-                    more = Thread32Next(snap, &mut e) != 0;
-                }
-                CloseHandle(snap);
-            }
-        }
-        // From here on no allocation and nothing freed: `threads` has its room already.
-        let mut threads = Vec::with_capacity(ids.len());
-        let mut missed = 0;
-        for &id in &ids {
-            // SAFETY: as above.
-            unsafe {
-                let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id);
-                if h.is_null() {
-                    // A thread that ended since the snapshot, as a rule.
-                    continue;
-                }
-                if SuspendThread(h) != u32::MAX {
-                    threads.push(h);
-                } else {
-                    missed += 1;
-                    CloseHandle(h);
-                }
-            }
-        }
-        Self { threads, missed, _ids: ids }
-    }
-}
-
-impl Drop for Frozen {
-    fn drop(&mut self) {
-        for &h in &self.threads {
-            // SAFETY: handles we opened and suspended.
-            unsafe {
-                ResumeThread(h);
-                CloseHandle(h);
-            }
-        }
-    }
+    if stored.is_err() { changed() } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -557,7 +387,7 @@ mod tests {
         assert_eq!(state, State::Free);
         let block = Block::make(at, doubles as *const () as usize, state, &JOB, LEN, 0).unwrap();
         T_DOUBLE.store(block.tramp(), SeqCst);
-        install(at, &block, state, &seen, LEN).unwrap();
+        install(at, &block, &seen, LEN).unwrap();
         assert_eq!(now(at)[5..7], [0xCC, 0xCC]);
         assert_eq!(now(at)[7..], JOB[7..]);
         assert_eq!(call(at), 42);
@@ -567,7 +397,7 @@ mod tests {
         let state = classify(at, &seen, &JOB, LEN).unwrap();
         let block2 = Block::make(at, plus_one as *const () as usize, state, &JOB, LEN, 0).unwrap();
         T_PLUS.store(block2.tramp(), SeqCst);
-        install(at, &block2, state, &seen, LEN).unwrap();
+        install(at, &block2, &seen, LEN).unwrap();
         let mut old = 0;
         unsafe {
             VirtualProtect(at as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old);
@@ -588,7 +418,7 @@ mod tests {
         let state = classify(at, &seen, &JOB, LEN).unwrap();
         let block = Block::make(at, plus_one_u as *const () as usize, state, &JOB, LEN, 0).unwrap();
         U_PLUS.store(block.tramp(), SeqCst);
-        install(at, &block, state, &seen, LEN).unwrap();
+        install(at, &block, &seen, LEN).unwrap();
         // causeway-bank's shape: its jump, then the job's own two bytes.
         let mut old = 0;
         unsafe {
@@ -602,7 +432,7 @@ mod tests {
         assert!(matches!(state, State::Ridden { filler: Filler::Prologue, .. }));
         let block2 = Block::make(at, doubles_u as *const () as usize, state, &JOB, LEN, 0).unwrap();
         U_DOUBLE.store(block2.tramp(), SeqCst);
-        install(at, &block2, state, &seen, LEN).unwrap();
+        install(at, &block2, &seen, LEN).unwrap();
         assert_eq!(now(at)[5..7], [0xCC, 0xCC], "DriveHUD's shape again");
         assert_eq!(call(at), 44, "DriveHUD first, then the other rider, then the job");
     }
@@ -614,7 +444,7 @@ mod tests {
         let block = Block::make(at, doubles as *const () as usize, State::Free, &JOB, LEN, 0).unwrap();
         let mut stale = seen.clone();
         stale[10] ^= 0xFF;
-        assert!(install(at, &block, State::Free, &stale, LEN).unwrap_err().contains("changed"));
+        assert!(install(at, &block, &stale, LEN).unwrap_err().contains("changed"));
         assert_eq!(now(at), seen, "untouched");
         block.free();
     }

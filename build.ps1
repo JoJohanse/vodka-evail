@@ -27,11 +27,11 @@ The DriveHUD version written into the download's name and text.
 .\build.ps1
 
 .EXAMPLE
-.\build.ps1 -Release -Version v2.0.1
+.\build.ps1 -Release -Version v2.1.1
 #>
 param(
     [switch]$Release,
-    [string]$Version = 'v2.0.1'
+    [string]$Version = 'v2.1.1'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -133,7 +133,7 @@ other mods, and goes on working after an update.
 
 INSTALL
 1. Install vodka or larp-more-better, and check that the game runs.
-   DriveHUD is made for the game's build 1.0.2.1 and tested with vodka v0.8.1 and v0.9.0-rc.4 and
+   DriveHUD is made for the game's build 1.0.2.1 and tested with vodka v0.8.1 and v0.9.0 and
    larp-more-better v0.8.1.
 2. Unzip this download to a folder, and double-click install.cmd.
    It finds vodka and larp-more-better (or asks for the folder) and puts drivehud.dll in the mods folder.
