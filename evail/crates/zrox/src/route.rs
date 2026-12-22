@@ -234,6 +234,13 @@ impl Bend {
         };
         Turn { degrees: if self.total < 0.0 { -degrees } else { degrees }, left: self.counted }
     }
+
+    /// The place to look on from for the bend after this one, which was found looking from `from`:
+    /// always farther on than that. (A bend measured without the opposite one right before it may
+    /// end where the look began, and would be found again from there for ever.)
+    pub(crate) fn past(&self, from: f32) -> f32 {
+        self.end.min(self.middle - STEP).min(from - 1.0)
+    }
 }
 
 pub(crate) fn flat(v: Vec3) -> Vec3 {
@@ -499,7 +506,7 @@ impl Route {
                 break;
             }
             found.extend(self.corner(&b, &|_| None));
-            at = b.end.min(b.middle - STEP);
+            at = b.past(at);
         }
         found
     }

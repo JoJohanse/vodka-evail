@@ -31,11 +31,15 @@ pub struct State {
     jet_skis: Vec<u64>,
     /// The vehicle model of the last reading, its kind, name and top speed.
     model: u64,
+    /// Which vehicle that was (its slot among the game's): another of the same model may be tuned.
+    vehicle: u32,
     kind: Option<Kind>,
     name: String,
     top: f32,
     /// How long a "plane" has hung in the air nearly still (then it is a helicopter).
     hovering_ms: u32,
+    /// The lowest this model was above the ground (m): a big plane stands higher than a small one flies.
+    lowest: Option<f32>,
     /// When the last reading was taken (ms; the timer runs as often as the game lets it).
     last_ms: u64,
     /// A cutscene played at the last reading.
@@ -99,12 +103,16 @@ impl State {
     }
 
     /// Looks up what the vehicle is, when it is another than last time.
-    fn identify(&mut self, g: &Game<'_>, model: u64, handle: ScriptHandle) {
-        if self.kind.is_some() && model == self.model {
+    fn identify(&mut self, g: &Game<'_>, model: u64, vehicle: u32, handle: ScriptHandle) {
+        if self.kind.is_some() && model == self.model && vehicle == self.vehicle {
             return;
         }
         self.learn(g);
+        if model != self.model {
+            self.lowest = None;
+        }
         self.model = model;
+        self.vehicle = vehicle;
         self.kind = Some(self.kind_of(model));
         self.name = match self.names.binary_search_by_key(&model, |e| e.0) {
             Ok(i) => self.names[i].1.clone(),
@@ -120,7 +128,7 @@ impl State {
     pub fn on_the_road(&mut self, g: &Game<'_>) -> Option<crate::route::Drive> {
         let me = g.player().ok()?;
         let v = me.vehicle().ok()??;
-        self.identify(g, v.model().ok()?.hash(), v.handle().ok()?);
+        self.identify(g, v.model().ok()?.hash(), v.slot(), v.handle().ok()?);
         if matches!(self.kind, Some(Kind::Boat | Kind::JetSki | Kind::Helicopter | Kind::Plane)) {
             return None;
         }
@@ -170,14 +178,18 @@ pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
     };
     let model = v.model()?.hash();
     let handle = v.handle()?;
-    s.identify(g, model, handle);
+    s.identify(g, model, v.slot(), handle);
     let mut kind = s.kind.unwrap_or(Kind::Car);
     let velocity = v.velocity()?;
     let speed = velocity.length();
     let flying = matches!(kind, Kind::Helicopter | Kind::Plane);
     let height = if flying { natives::height_above_ground(g, handle).unwrap_or(f32::NAN) } else { f32::NAN };
+    if height.is_finite() {
+        s.lowest = Some(s.lowest.map_or(height, |l| l.min(height)));
+    }
     // A plane can't hang still in the air: one that does is a helicopter the name list missed.
-    if kind == Kind::Plane && height > 4.0 && speed < 6.0 {
+    // (In the air is well above where it was lowest: a big plane's middle is over 4 m up on the ground.)
+    if kind == Kind::Plane && height > 4.0 && s.lowest.is_some_and(|l| height > l + 3.0) && speed < 6.0 {
         s.hovering_ms += dt;
         if s.hovering_ms >= 1500 {
             kind = Kind::Helicopter;

@@ -310,7 +310,7 @@ struct Behind {
 
 /// One for the gauge and one for its menu.
 static BEHIND: [Mutex<Option<Behind>>; 2] = [const { Mutex::new(None) }; 2];
-static OLD: Mutex<Vec<(Instant, Behind)>> = Mutex::new(Vec::new());
+static OLD: Mutex<super::gpu::Kept<Behind>> = Mutex::new(super::gpu::Kept::new());
 
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
@@ -401,13 +401,10 @@ pub(super) fn draw(
     let size = [x1 - x0, y1 - y0];
     let small_size = size.map(|v| (v as f32 / block).ceil() as u32);
 
-    let now = Instant::now();
     let mut kept = BEHIND[slot].lock().unwrap_or_else(|e| e.into_inner());
     if kept.as_ref().is_none_or(|b| b.size != size || b.format != format || b.small_size != small_size) {
-        let mut old = OLD.lock().unwrap_or_else(|e| e.into_inner());
-        old.retain(|(since, _)| now.saturating_duration_since(*since) < KEPT);
         if let Some(b) = kept.take() {
-            old.push((now, b));
+            OLD.lock().unwrap_or_else(|e| e.into_inner()).keep(Instant::now(), b, KEPT, 4);
         }
         *kept = Behind::new(host, size, small_size, format);
     }
@@ -466,7 +463,7 @@ pub(super) fn draw(
         list.SetGraphicsRootShaderResourceView(1, picture.buffer.GetGPUVirtualAddress());
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
 
-        let target = host.rtv(0, &behind.small);
+        let target = host.rtv(0, &behind.small, SHRUNK);
         list.SetPipelineState(&pass.shrink);
         list.SetGraphicsRoot32BitConstants(0, shrinking.len() as u32, shrinking.as_ptr().cast(), head.len() as u32);
         list.SetGraphicsRootDescriptorTable(2, view_of_copy);
@@ -476,7 +473,7 @@ pub(super) fn draw(
         list.DrawInstanced(3, 1, 0, 0);
         list.ResourceBarrier(&[transition(&behind.small, D3D12_RESOURCE_STATE_RENDER_TARGET, REST)]);
 
-        let target = host.rtv(1, back);
+        let target = host.rtv(1, back, format);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRoot32BitConstants(0, drawing.len() as u32, drawing.as_ptr().cast(), head.len() as u32);
         list.SetGraphicsRootDescriptorTable(2, view_of_small);

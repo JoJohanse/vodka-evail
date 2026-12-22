@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, Interface, w};
 
-use super::gpu::{Gpu, Lists, transition};
+use super::gpu::{Gpu, Kept, Lists, transition};
 
 type PresentFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
 type Present1Fn = unsafe extern "system" fn(*mut c_void, u32, u32, *const DXGI_PRESENT_PARAMETERS) -> HRESULT;
@@ -226,17 +226,18 @@ fn start_once() -> Result<(), String> {
     if !layers.is_empty() {
         crate::log!("screen: graphics layers loaded: {}", layers.join(", "));
     }
-    // Something not ready yet (a layer still starting) is given a few more seconds.
+    // Something not ready yet (a layer still starting) is given a few more seconds, asked often: a
+    // port makes its swap chain less than a second after its mods are loaded.
     let mut tries = 0;
     let addresses = loop {
         match probe(make_d3d11) {
             Ok(a) => break a,
-            Err(e) if tries < 5 => {
+            Err(e) if tries < 25 => {
                 if tries == 0 {
                     crate::log!("screen: {e}; trying again");
                 }
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::thread::sleep(std::time::Duration::from_millis(200));
             }
             Err(e) => {
                 let layers = self::layers();
@@ -276,13 +277,20 @@ fn start_once() -> Result<(), String> {
 // ---- The detours -------------------------------------------------------------------------------
 
 unsafe extern "system" fn present(this: *mut c_void, interval: u32, flags: u32) -> HRESULT {
-    on_present(this, flags);
+    // Held until the original is through: it may call `Present1` in its turn.
+    let depth = Depth::enter();
+    if depth.is_some() {
+        on_present(this, flags);
+    }
     // SAFETY: the original, with what it was given.
     unsafe { std::mem::transmute::<usize, PresentFn>(PRESENT.load(Ordering::Acquire))(this, interval, flags) }
 }
 
 unsafe extern "system" fn present1(this: *mut c_void, interval: u32, flags: u32, params: *const DXGI_PRESENT_PARAMETERS) -> HRESULT {
-    on_present(this, flags);
+    let depth = Depth::enter();
+    if depth.is_some() {
+        on_present(this, flags);
+    }
     // SAFETY: as above.
     unsafe { std::mem::transmute::<usize, Present1Fn>(PRESENT1.load(Ordering::Acquire))(this, interval, flags, params) }
 }
@@ -314,6 +322,23 @@ fn made(device: *mut c_void, out: *mut *mut c_void) {
     }
     // SAFETY: the device given and the swap chain made, both alive here.
     let chain = unsafe { *out } as usize;
+    // A new swap chain may lie where an old one did: nothing known of that one holds for it.
+    UNKNOWN.store(0, Ordering::Release);
+    {
+        let mut kept = CHAIN.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.as_ref().is_some_and(|c| c.at == chain) {
+            set_backs(&[]);
+            if let Some(mut old) = kept.take() {
+                old.lists.idle();
+            }
+        }
+    }
+    {
+        let mut space = SPACE.lock().unwrap_or_else(PoisonError::into_inner);
+        if space.is_some_and(|(at, _)| at == chain) {
+            *space = None;
+        }
+    }
     let Some(device) = (unsafe { windows::core::IUnknown::from_raw_borrowed(&device) }) else { return };
     match device.cast::<ID3D12CommandQueue>() {
         Ok(queue) => {
@@ -387,26 +412,31 @@ struct Chain {
     gpu: Gpu,
     lists: Lists,
     buffers: u32,
-    /// Its buffers (held until a resize; their addresses are in [`BACKS`]), their size and format.
-    #[allow(dead_code)]
-    backs: Vec<ID3D12Resource>,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
+    /// The screen's colour space as it was first drawn on, for one whose own was set before
+    /// DriveHUD was there.
+    screen: Option<i32>,
 }
 
 static CHAIN: Mutex<Option<Chain>> = Mutex::new(None);
 
-/// The addresses of the swap chain's buffers, for [`copy_resource`].
+/// The addresses of the swap chain's buffers, for [`copy_resource`]. Only their addresses: with one
+/// of its buffers held, a swap chain that was let go lives on, and Windows makes no other on its
+/// window.
 static BACKS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 /// The buffer the gauge was last drawn on under the game's interface (0: none since the last
 /// present).
 static UNDER: AtomicUsize = AtomicUsize::new(0);
+/// Presents in a row with nothing to draw, and after how many what was drawn from is let go.
+static IDLE: AtomicU32 = AtomicU32::new(0);
+const IDLE_PRESENTS: u32 = 240;
+/// The swap chain whose queue could not be found (0: none).
+static UNKNOWN: AtomicUsize = AtomicUsize::new(0);
 /// Presents with the gauge drawn under the interface.
 static UNDER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-fn set_backs(backs: &[ID3D12Resource]) {
+fn set_backs(backs: &[usize]) {
     for (i, b) in BACKS.iter().enumerate() {
-        b.store(backs.get(i).map_or(0, |r| r.as_raw() as usize), Ordering::Release);
+        b.store(backs.get(i).copied().unwrap_or(0), Ordering::Release);
     }
 }
 
@@ -430,9 +460,13 @@ fn on_present(this: *mut c_void, flags: u32) {
     // DXGI_PRESENT_TEST shows nothing.
     if flags & 1 != 0 || !super::shown() {
         UNDER.store(0, Ordering::Relaxed);
+        // On foot or in a menu: what the last gauges drew from is let go once their lists have long run.
+        if IDLE.fetch_add(1, Ordering::Relaxed) == IDLE_PRESENTS {
+            UNDER_HELD.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
         return;
     }
-    let Some(_depth) = Depth::enter() else { return };
+    IDLE.store(0, Ordering::Relaxed);
     if draw(this) {
         DRAWN.fetch_add(1, Ordering::Relaxed);
     } else if MISSED.fetch_add(1, Ordering::Relaxed) % 600 == 0 {
@@ -447,6 +481,9 @@ fn draw(this: *mut c_void) -> bool {
     let Ok(chain3) = chain.cast::<IDXGISwapChain3>() else { return false };
     // SAFETY: plain queries on a live swap chain.
     let Ok(desc) = (unsafe { chain3.GetDesc1() }) else { return false };
+    if UNKNOWN.load(Ordering::Acquire) == this as usize {
+        return false;
+    }
     let mut kept = CHAIN.lock().unwrap_or_else(PoisonError::into_inner);
     if kept.as_ref().is_none_or(|c| c.at != this as usize || c.buffers != desc.BufferCount) {
         set_backs(&[]);
@@ -459,11 +496,10 @@ fn draw(this: *mut c_void) -> bool {
         }
     }
     let Some(c) = kept.as_mut() else { return false };
-    (c.size, c.format) = ([desc.Width, desc.Height], desc.Format);
     OUT_FORMAT.store(desc.Format.0, Ordering::Release);
     OUT_W.store(desc.Width, Ordering::Release);
     OUT_H.store(desc.Height, Ordering::Release);
-    let space = SPACE.lock().unwrap_or_else(PoisonError::into_inner).filter(|(at, _)| *at == this as usize).map(|(_, s)| s);
+    let space = SPACE.lock().unwrap_or_else(PoisonError::into_inner).filter(|(at, _)| *at == this as usize).map(|(_, s)| s).or(c.screen);
     PQ.store(desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM && space == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0), Ordering::Relaxed);
     if FORMAT.swap(desc.Format.0, Ordering::Relaxed) != desc.Format.0 {
         crate::log!("screen: drawing on {}x{} pictures, format {}, {} buffers{}", desc.Width, desc.Height, desc.Format.0, desc.BufferCount, if pq() { ", HDR10" } else { "" });
@@ -494,21 +530,71 @@ fn draw(this: *mut c_void) -> bool {
     c.lists.send(index, keep)
 }
 
-/// Gets what drawing on this swap chain needs: its queue (a Direct3D 12 swap chain gives it as its
-/// "device"), the queue's device, our lists.
-fn attach(chain: &IDXGISwapChain3, at: usize, buffers: u32) -> Option<Chain> {
-    // The queue it was made with; swap chains made before DriveHUD was there are not known.
-    let known = QUEUES.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(c, _)| *c == at).map(|(_, q)| q.clone());
-    // SAFETY: plain queries on live objects.
-    let queue: ID3D12CommandQueue = match known.map(Ok).unwrap_or_else(|| unsafe { chain.GetDevice::<ID3D12CommandQueue>() }) {
-        Ok(q) => q,
-        Err(e) => {
-            static SAID: AtomicUsize = AtomicUsize::new(0);
-            if SAID.swap(at, Ordering::Relaxed) != at {
-                crate::log!("screen: the queue of this swap chain is not known ({e}): nothing drawn on it");
-            }
-            return None;
+/// The queue a swap chain made before DriveHUD was there presents on. It has it in itself and tells
+/// it no one (`GetDevice` knows the device only): found by its table of functions, which is that of
+/// every queue of its device.
+fn queue_in(chain: &IDXGISwapChain3) -> windows::core::Result<ID3D12CommandQueue> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    const WORD: usize = size_of::<usize>();
+    // The bytes that can be read from `at` on.
+    let readable = |at: usize| {
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query about an address; the answer is ours.
+        let known = unsafe { VirtualQuery(at as *const c_void, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        if known && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 { m.BaseAddress as usize + m.RegionSize - at } else { 0 }
+    };
+    // SAFETY: plain queries and creation; a queue of our own, only for its table.
+    let (device, table) = unsafe {
+        let device = chain.GetDevice::<ID3D12Device>()?;
+        let own: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+        let table = *(own.as_raw() as *const usize);
+        (device, table)
+    };
+    let from = chain.as_raw() as usize;
+    for at in (from..from + readable(from).min(0x400)).step_by(WORD) {
+        // SAFETY: readable, as asked just now.
+        let object = unsafe { *(at as *const usize) };
+        // SAFETY: as above.
+        if object == 0 || object % WORD != 0 || readable(object) < WORD || unsafe { *(object as *const usize) } != table {
+            continue;
         }
+        let raw = object as *mut c_void;
+        // SAFETY: an object with a queue's table, held by the live swap chain; borrowed, then a
+        // reference of our own.
+        let Some(queue) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&raw) }) else { continue };
+        let mut its: Option<ID3D12Device> = None;
+        // SAFETY: a plain query.
+        if unsafe { queue.GetDevice(&mut its) }.is_ok() && its.is_some_and(|d| d == device) {
+            return Ok(queue.clone());
+        }
+    }
+    Err(windows::Win32::Foundation::E_NOINTERFACE.into())
+}
+
+/// The colour space of the screen a swap chain shows on.
+fn screen_space(chain: &IDXGISwapChain3) -> Option<i32> {
+    // SAFETY: plain queries on live objects.
+    unsafe { chain.GetContainingOutput().ok()?.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok().map(|d| d.ColorSpace.0) }
+}
+
+/// Gets what drawing on this swap chain needs: the queue it presents on, the queue's device, our
+/// lists.
+fn attach(chain: &IDXGISwapChain3, at: usize, buffers: u32) -> Option<Chain> {
+    // The queue it was made with; for one made before DriveHUD was there, the one it has in it.
+    let known = QUEUES.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(c, _)| *c == at).map(|(_, q)| q.clone());
+    let queue: ID3D12CommandQueue = match known {
+        Some(q) => q,
+        None => match queue_in(chain) {
+            Ok(q) => {
+                crate::log!("screen: the swap chain was made before DriveHUD was there: its queue is found in it");
+                q
+            }
+            Err(e) => {
+                crate::log!("screen: the queue of this swap chain is not known ({e}): nothing drawn on it");
+                UNKNOWN.store(at, Ordering::Release);
+                return None;
+            }
+        },
     };
     // SAFETY: as above.
     let desc = unsafe { queue.GetDesc() };
@@ -525,21 +611,21 @@ fn attach(chain: &IDXGISwapChain3, at: usize, buffers: u32) -> Option<Chain> {
     let device = device?;
     let gpu = Gpu::new(device.clone()).inspect_err(|e| crate::log!("screen: no views ({e})")).ok()?;
     let lists = Lists::new(&device, queue, buffers).inspect_err(|e| crate::log!("screen: no command lists ({e})")).ok()?;
-    // SAFETY: plain queries; the buffers are held until a resize.
-    let backs: Vec<ID3D12Resource> = (0..buffers).filter_map(|i| unsafe { chain.GetBuffer::<ID3D12Resource>(i) }.ok()).collect();
+    // SAFETY: plain queries; the buffers are let go at once.
+    let backs: Vec<usize> = (0..buffers).filter_map(|i| unsafe { chain.GetBuffer::<ID3D12Resource>(i) }.ok()).map(|b| b.as_raw() as usize).collect();
     set_backs(&backs);
     hook_copy(&device);
     crate::log!("screen: drawing on the port's swap chain ({buffers} buffers)");
-    Some(Chain { at, gpu, lists, buffers, backs, size: [0; 2], format: DXGI_FORMAT_UNKNOWN })
+    Some(Chain { at, gpu, lists, buffers, screen: screen_space(chain) })
 }
 
 // ---- Under the game's interface ------------------------------------------------------------
 
 type CopyFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
 static COPY: AtomicUsize = AtomicUsize::new(0);
-/// What the gauges drawn under the interface drew from, kept a while (the lists are vodka's: we
-/// do not know when they have run; two seconds is many frames).
-static UNDER_HELD: Mutex<Vec<(std::time::Instant, ID3D12Resource)>> = Mutex::new(Vec::new());
+/// What the gauges drawn under the interface drew from (the lists are vodka's).
+static UNDER_HELD: Mutex<Kept<ID3D12Resource>> = Mutex::new(Kept::new());
+const UNDER_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Hooks the command lists' `CopyResource` (slot 17), found on a list of our own on the game's
 /// device. vodka puts each picture into the swap chain's buffer with it, and then draws the game's
@@ -589,6 +675,8 @@ static OUT_FORMAT: AtomicI32 = AtomicI32::new(0);
 /// of the swap chain's (ms since DriveHUD started; 0: never), and how often.
 static PROXY_AT: AtomicU64 = AtomicU64::new(0);
 static PROXY_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// That buffer.
+static PROXY: AtomicUsize = AtomicUsize::new(0);
 /// What the gauges drawn under the interface are recorded with: views of their own, so that a
 /// present on another thread at the same time does not share them.
 static UNDER_GPU: Mutex<Option<(usize, Gpu)>> = Mutex::new(None);
@@ -605,19 +693,59 @@ fn now_ms() -> u64 {
 /// not those presented here.
 fn proxied_just_now() -> bool {
     let at = PROXY_AT.load(Ordering::Acquire);
-    at != 0 && now_ms().saturating_sub(at) < 150
+    // A second: after a hitch the pictures made from the last one have the gauge on them still.
+    at != 0 && now_ms().saturating_sub(at) < 1000
 }
 
-/// Formats a view of `format` can be made for.
-fn same_family(a: DXGI_FORMAT, b: DXGI_FORMAT) -> bool {
-    let family = |f: DXGI_FORMAT| match f {
-        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => 1,
-        DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 2,
-        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM => 3,
-        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => 4,
-        _ => 0,
+/// Whether a texture made as `made` can be drawn on as `format`: the same, or the same without a type.
+fn seen_as(made: DXGI_FORMAT, format: DXGI_FORMAT) -> bool {
+    let typeless = match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        DXGI_FORMAT_B8G8R8A8_UNORM => DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        DXGI_FORMAT_R10G10B10A2_UNORM => DXGI_FORMAT_R10G10B10A2_TYPELESS,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        _ => return false,
     };
-    family(a) != 0 && family(a) == family(b)
+    made == format || made == typeless
+}
+
+/// Whose code a frame of the stack is in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Whose {
+    /// DriveHUD's own, or Direct3D's.
+    Passed,
+    /// The program itself (the port).
+    App,
+    /// A maker of frames, whose copies are of finished pictures.
+    Maker,
+    /// Another module, at this address.
+    Layer(usize),
+}
+
+/// What a module's file says of it.
+fn whose_file(file: &str, module: usize) -> Whose {
+    match file {
+        "d3d12.dll" | "d3d12core.dll" | "d3d12sdklayers.dll" | "sl.interposer.dll" => Whose::Passed,
+        _ if ["sl.", "nvngx", "_nvngx", "amd_fidelityfx", "ffx_", "libxe"].iter().any(|p| file.starts_with(p)) => Whose::Maker,
+        _ => Whose::Layer(module),
+    }
+}
+
+/// Whether the program asked, by the frames from the call up: nothing but Direct3D between, or layers
+/// that hand each call on (ReShade, another mod's hook) in one frame each. One with more to it than
+/// that is at work of its own.
+fn asked_by_the_app(frames: impl IntoIterator<Item = Whose>) -> bool {
+    let mut layers = Vec::new();
+    for whose in frames {
+        match whose {
+            Whose::Passed => {}
+            Whose::App => return true,
+            Whose::Maker => return false,
+            Whose::Layer(m) if layers.contains(&m) => return false,
+            Whose::Layer(m) => layers.push(m),
+        }
+    }
+    false
 }
 
 /// Whether the copy being made was asked for by the program itself (vodka.exe), and not by a
@@ -628,36 +756,56 @@ fn same_family(a: DXGI_FORMAT, b: DXGI_FORMAT) -> bool {
 fn from_the_app() -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW};
-    let mut frames = [std::ptr::null_mut::<c_void>(); 8];
+    // In the tests the program is the module the hooks are in.
+    if cfg!(test) {
+        return true;
+    }
+    let mut frames = [std::ptr::null_mut::<c_void>(); 10];
     // SAFETY: our own buffer.
     let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
     // SAFETY: plain queries.
     let (exe, own) = unsafe { (GetModuleHandleW(std::ptr::null()) as usize, crate::log::own_module()) };
-    for &f in &frames[..n] {
+    asked_by_the_app(frames[..n].iter().map(|&f| {
         let mut m = std::ptr::null_mut();
         // SAFETY: an address looked up, the module's count left as it is.
         if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, f as *const u16, &mut m) } == 0 {
-            return false;
+            return Whose::Maker;
         }
         let m = m as usize;
         if m == own {
-            continue;
+            return Whose::Passed;
         }
         if m == exe {
-            return true;
+            return Whose::App;
         }
-        let mut name = [0u16; 260];
+        let mut name = [0u16; 520];
         // SAFETY: our buffer.
         let len = unsafe { GetModuleFileNameW(m as _, name.as_mut_ptr(), name.len() as u32) } as usize;
         let name = String::from_utf16_lossy(&name[..len]).to_ascii_lowercase();
-        let file = name.rsplit('\\').next().unwrap_or("");
-        // Direct3D's own layers, and Streamline's interposer, between the program and the card.
-        if matches!(file, "d3d12.dll" | "d3d12core.dll" | "d3d12sdklayers.dll" | "sl.interposer.dll") {
+        whose_file(name.rsplit('\\').next().unwrap_or(""), m)
+    }))
+}
+
+thread_local! {
+    /// The list and the buffer of the last transition from the present state to a copy's
+    /// destination recorded on this thread: how a port begins the picture it will present.
+    static BEGUN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Notes a buffer that a port begins a picture in ([`BEGUN`]).
+fn begun(list: *mut c_void, all: &[D3D12_RESOURCE_BARRIER]) {
+    for b in all {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
             continue;
         }
-        return false;
+        // SAFETY: a transition barrier, as its type says.
+        let t = unsafe { &b.Anonymous.Transition };
+        if t.StateBefore == D3D12_RESOURCE_STATE_PRESENT && t.StateAfter == D3D12_RESOURCE_STATE_COPY_DEST {
+            // SAFETY: the pointer in it, read without a reference taken.
+            let at: usize = unsafe { std::mem::transmute_copy(&t.pResource) };
+            BEGUN.with(|b| b.set((list as usize, at)));
+        }
     }
-    false
 }
 
 unsafe extern "system" fn copy_resource(list: *mut c_void, dst: *mut c_void, src: *mut c_void) {
@@ -675,8 +823,18 @@ unsafe extern "system" fn copy_resource(list: *mut c_void, dst: *mut c_void, src
         return;
     };
     let native = BACKS.iter().any(|b| b.load(Ordering::Acquire) == d);
+    if native && src as usize == PROXY.load(Ordering::Acquire) && proxied_just_now() {
+        // The finished picture on its way from the buffer the port drew it in: the gauge is on it, the
+        // game's interface over that (larp-more-better, with a queue of its own to present on).
+        UNDER.store(d, Ordering::Release);
+        return;
+    }
     if !native {
-        // A buffer like the swap chain's: Streamline's, that vodka draws its pictures on.
+        // A buffer like the swap chain's that the port draws its pictures in: Streamline's, or one of
+        // its own. One the title copies a picture into for itself is not begun as a presented one is.
+        if BEGUN.with(Cell::get) != (list.as_raw() as usize, d) {
+            return;
+        }
         // SAFETY: a plain query.
         let desc = unsafe { back.GetDesc() };
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -686,7 +844,7 @@ unsafe extern "system" fn copy_resource(list: *mut c_void, dst: *mut c_void, src
             || desc.DepthOrArraySize != 1
             || desc.SampleDesc.Count != 1
             || (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0) == 0
-            || !same_family(desc.Format, format)
+            || !seen_as(desc.Format, format)
         {
             return;
         }
@@ -711,8 +869,11 @@ unsafe extern "system" fn copy_resource(list: *mut c_void, dst: *mut c_void, src
     if let Some(held) = super::record_gauge_under(gpu, list, back, format, w, h) {
         let now = std::time::Instant::now();
         let mut kept = UNDER_HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|(at, _)| now.duration_since(*at) < std::time::Duration::from_secs(2));
-        kept.push((now, held));
+        match kept.last().filter(|(_, last)| *last == held) {
+            // The same picture as in the last frame.
+            Some((at, _)) => *at = now,
+            None => kept.keep(now, held, UNDER_KEPT, 16),
+        }
     }
     // The look's first copy of the corner, with the gauge on it (or gone), before the game's
     // interface goes over it; the second when vodka is done with the buffer ([`resource_barrier`]).
@@ -728,6 +889,7 @@ unsafe extern "system" fn copy_resource(list: *mut c_void, dst: *mut c_void, src
         if PROXY_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
             crate::log!("screen: the gauge goes under the game's interface on the port's own buffer (Streamline's frame generation)");
         }
+        PROXY.store(d, Ordering::Release);
         PROXY_AT.store(now_ms(), Ordering::Release);
     }
 }
@@ -741,6 +903,10 @@ unsafe extern "system" fn resource_barrier(list: *mut c_void, n: u32, barriers: 
     let original = BARRIER.load(Ordering::Acquire);
     if original == 0 {
         return;
+    }
+    if !barriers.is_null() && n > 0 && super::gauge_shown() {
+        // SAFETY: the barriers the call was given.
+        begun(list, unsafe { std::slice::from_raw_parts(barriers, n as usize) });
     }
     let pending = PENDING.load(Ordering::Acquire);
     if pending != 0 && list as usize == PENDING_LIST.load(Ordering::Acquire) && !barriers.is_null() && n > 0 {
@@ -896,5 +1062,252 @@ mod tests {
         // The test runs without layers: Windows' own DLLs are not named.
         let _ = probe(make_d3d11);
         assert!(layers().iter().all(|p| !p.to_ascii_lowercase().ends_with("\\dxgi.dll")), "{:?}", layers());
+    }
+
+    // ---- With a Direct3D 12 device (WARP) ----
+
+    /// A device, a queue and a window of our own, and a swap chain on them.
+    struct Port {
+        factory: IDXGIFactory4,
+        device: ID3D12Device,
+        queue: ID3D12CommandQueue,
+        hwnd: HWND,
+    }
+
+    const OUT: [u32; 2] = [1280, 720];
+
+    impl Port {
+        fn new() -> Port {
+            // SAFETY: plain creation.
+            unsafe {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&warp, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device).expect("a device");
+                let device = device.expect("a device");
+                let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
+                let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP, 0, 0, OUT[0] as i32, OUT[1] as i32, None, None, None, None).expect("a window");
+                Port { factory, device, queue, hwnd }
+            }
+        }
+
+        fn chain(&self) -> windows::core::Result<IDXGISwapChain3> {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: OUT[0],
+                Height: OUT[1],
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            // SAFETY: our queue and window.
+            unsafe { self.factory.CreateSwapChainForHwnd(&self.queue, self.hwnd, &desc, None, None) }?.cast()
+        }
+
+        fn made(&self, desc: &D3D12_RESOURCE_DESC, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+            let mut made = None;
+            // SAFETY: plain creation.
+            unsafe { self.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }.expect("made");
+            made.expect("made")
+        }
+
+        /// A texture like the swap chain's buffers.
+        fn texture(&self, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(OUT[0]),
+                Height: OUT[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            self.made(&desc, D3D12_HEAP_TYPE_DEFAULT, state)
+        }
+
+        /// Runs what `record` records, to its end.
+        fn run(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+            let mut lists = Lists::new(&self.device, self.queue.clone(), 1).expect("lists");
+            assert!(lists.open(0));
+            record(&lists.list.clone());
+            assert!(lists.send(0, Vec::new()));
+            lists.idle();
+        }
+
+        /// The texels of `texture`, which rests in the present state.
+        fn read(&self, texture: &ID3D12Resource) -> Vec<u32> {
+            let pitch = (OUT[0] * 4).next_multiple_of(256);
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: u64::from(pitch * OUT[1]),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let to = self.made(&desc, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            // SAFETY: an open list; the buffer holds the texture's rows; read once the card is done.
+            unsafe {
+                self.run(|list| {
+                    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&to),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: OUT[0], Height: OUT[1], Depth: 1, RowPitch: pitch },
+                            },
+                        },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+                });
+                let mut data = std::ptr::null_mut();
+                to.Map(0, None, Some(&mut data)).expect("mapped");
+                let all = std::slice::from_raw_parts(data.cast::<u32>(), (pitch / 4 * OUT[1]) as usize);
+                all.chunks_exact((pitch / 4) as usize).flat_map(|row| row[..OUT[0] as usize].to_vec()).collect()
+            }
+        }
+    }
+
+    impl Drop for Port {
+        fn drop(&mut self) {
+            // SAFETY: our own window.
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+
+    /// Loaded late, DriveHUD finds the queue of the swap chain that is there already.
+    #[test]
+    fn the_queue_is_found_in_a_swap_chain() {
+        let port = Port::new();
+        let chain = port.chain().expect("a swap chain");
+        // SAFETY: a plain query.
+        assert!(unsafe { chain.GetDevice::<ID3D12CommandQueue>() }.is_err(), "it does not say");
+        assert_eq!(queue_in(&chain).expect("found").as_raw(), port.queue.as_raw());
+    }
+
+    /// A swap chain drawn on and then let go leaves its window free for the next.
+    #[test]
+    fn a_swap_chain_drawn_on_can_be_made_again() {
+        let _one = crate::screen::ONE_GAUGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let port = Port::new();
+        let chain = port.chain().expect("a swap chain");
+        let kept = attach(&chain, chain.as_raw() as usize, 2).expect("what drawing needs");
+        assert!(BACKS.iter().filter(|b| b.load(Ordering::Acquire) != 0).count() == 2);
+        drop(chain);
+        port.chain().expect("another on the same window");
+        drop(kept);
+        set_backs(&[]);
+    }
+
+    /// The gauge under the interface, once: on the buffer the port draws its picture in, not again
+    /// on the finished one on its way to the swap chain, nor on a texture of the title's.
+    #[test]
+    fn drawn_once_under_the_interface() {
+        let _one = crate::screen::ONE_GAUGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let port = Port::new();
+        let chain = port.chain().expect("a swap chain");
+        let _kept = attach(&chain, chain.as_raw() as usize, 2).expect("what drawing needs");
+        OUT_FORMAT.store(DXGI_FORMAT_R8G8B8A8_UNORM.0, Ordering::Release);
+        OUT_W.store(OUT[0], Ordering::Release);
+        OUT_H.store(OUT[1], Ordering::Release);
+        crate::screen::show_gauge(crate::draw::gauge::Gauge { kind: 2, kmh: 120, top_kmh: 290, gear: Some(4), rpm: Some(4000), redline: 7000, flags: crate::draw::gauge::ENGINE_ON, ..Default::default() });
+        const PRESENT_: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PRESENT;
+        let (picture, own, titles) = (port.texture(D3D12_RESOURCE_STATE_COPY_SOURCE), port.texture(PRESENT_), port.texture(D3D12_RESOURCE_STATE_RENDER_TARGET));
+        // SAFETY: a plain query.
+        let back: ID3D12Resource = unsafe { chain.GetBuffer(chain.GetCurrentBackBufferIndex()) }.expect("a buffer");
+        // A picture as a port puts it in a buffer: from the present state and back to it.
+        let put = |to: &ID3D12Resource, from: &ID3D12Resource, rests: D3D12_RESOURCE_STATES| {
+            // SAFETY: an open list and live textures in the states said.
+            port.run(|list| unsafe {
+                if rests != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    list.ResourceBarrier(&[transition(from, rests, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                list.ResourceBarrier(&[transition(to, PRESENT_, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyResource(to, from);
+                list.ResourceBarrier(&[transition(to, D3D12_RESOURCE_STATE_COPY_DEST, PRESENT_)]);
+                if rests != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    list.ResourceBarrier(&[transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, rests)]);
+                }
+            })
+        };
+        // The first ones have the gauge drawn on its own thread.
+        let texels = |t: &ID3D12Resource| port.read(t);
+        let bare = {
+            crate::screen::hide_speed();
+            put(&own, &picture, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            texels(&own)
+        };
+        crate::screen::show_gauge(crate::draw::gauge::Gauge { kind: 2, kmh: 120, top_kmh: 290, gear: Some(4), rpm: Some(4000), redline: 7000, flags: crate::draw::gauge::ENGINE_ON, ..Default::default() });
+        let from = std::time::Instant::now();
+        let with = loop {
+            put(&own, &picture, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            let now = texels(&own);
+            if now != bare {
+                break now;
+            }
+            assert!(from.elapsed() < std::time::Duration::from_secs(20), "no gauge");
+        };
+        // The finished picture goes to the swap chain's buffer as it is.
+        put(&own, &picture, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        let last = texels(&own);
+        assert!(last != bare && with.len() == last.len());
+        UNDER.store(0, Ordering::Release);
+        put(&back, &own, PRESENT_);
+        assert!(texels(&back) == last, "drawn on twice");
+        assert_eq!(UNDER.load(Ordering::Acquire), back.as_raw() as usize, "the present knows that the gauge is on it");
+        // A picture straight into the swap chain's buffer has the gauge too.
+        put(&back, &picture, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        assert!(texels(&back) != bare);
+        // The title's own copy into a texture like it stays as it is.
+        // SAFETY: as above.
+        port.run(|list| unsafe {
+            list.ResourceBarrier(&[transition(&titles, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyResource(&titles, &picture);
+            list.ResourceBarrier(&[transition(&titles, D3D12_RESOURCE_STATE_COPY_DEST, PRESENT_)]);
+        });
+        assert!(texels(&titles) == bare, "a texture of the title's was drawn on");
+        crate::screen::hide_speed();
+        set_backs(&[]);
+        for at in [&OUT_W, &OUT_H] {
+            at.store(0, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn who_asked_for_a_copy() {
+        use Whose::*;
+        let file = |f: &str| whose_file(f, 7);
+        assert!(asked_by_the_app([Passed, Passed, App]));
+        assert!(asked_by_the_app([Passed, file("d3d12core.dll"), file("sl.interposer.dll"), App]));
+        // ReShade's list, or another mod's hook, that hands the call on.
+        assert!(asked_by_the_app([Passed, file("reshade64.dll"), App]));
+        assert!(asked_by_the_app([Passed, Layer(1), Layer(2), App]));
+        // A layer at work of its own as the program presents, and the makers of frames.
+        assert!(!asked_by_the_app([Passed, Layer(1), Layer(1), App]));
+        assert!(!asked_by_the_app([Passed, file("sl.dlss_g.dll"), App]));
+        assert!(!asked_by_the_app([Passed, file("nvngx_dlssg.dll"), App]));
+        assert!(!asked_by_the_app([Passed, Passed]));
+    }
+
+    #[test]
+    fn textures_that_can_be_drawn_on() {
+        assert!(seen_as(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(seen_as(DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!seen_as(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!seen_as(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM));
     }
 }

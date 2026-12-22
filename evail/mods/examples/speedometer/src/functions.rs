@@ -17,12 +17,16 @@ pub const HOOD: u32 = 16;
 pub const LOCKED: u32 = 32;
 pub const ENGINE: u32 = 64;
 
-/// What was switched on here, and the vehicle (its address) that is for.
+/// What was switched on here, and the vehicle that is for: its address, and its place among the
+/// game's vehicles with the count of how often that was used (the game gives a vehicle that is
+/// gone's address to a new one, whose lamps would be on then).
 static ON: AtomicU32 = AtomicU32::new(0);
 static FOR: AtomicUsize = AtomicUsize::new(0);
+static FOR_SLOT: AtomicU32 = AtomicU32::new(0);
 
 fn switched(v: &Vehicle<'_>) -> u32 {
-    if FOR.load(Ordering::Relaxed) == v.address() { ON.load(Ordering::Relaxed) } else { 0 }
+    let same = FOR.load(Ordering::Relaxed) == v.address() && FOR_SLOT.load(Ordering::Relaxed) == v.slot();
+    if same { ON.load(Ordering::Relaxed) } else { 0 }
 }
 
 /// Switches `bit` for the vehicle the player is in. Whether it is on now.
@@ -57,6 +61,7 @@ pub fn toggle(g: &Game<'_>, bit: u32) -> Result<bool> {
         _ => return Err(Error::Refused("no such function")),
     }
     FOR.store(v.address(), Ordering::Relaxed);
+    FOR_SLOT.store(v.slot(), Ordering::Relaxed);
     ON.store(if now { was | bit } else { was & !bit }, Ordering::Relaxed);
     Ok(now)
 }

@@ -1,5 +1,6 @@
 //! DriveHUD's log: `DriveHUD.log` beside `drivehud.dll` (vodka's `mods` folder), started anew at
-//! each start, with the time of each line. `log!` writes a line.
+//! each start, with the time of each line; where nothing can be written there (vodka under Program
+//! Files), in [`spare_folder`]. `log!` writes a line.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -40,11 +41,18 @@ pub fn own_folder() -> Option<PathBuf> {
         .clone()
 }
 
+/// Where DriveHUD's files go when its own folder takes none: `%LOCALAPPDATA%\DriveHUD`, made here.
+pub fn spare_folder() -> Option<PathBuf> {
+    let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?).join("DriveHUD");
+    std::fs::create_dir_all(&folder).ok()?;
+    Some(folder)
+}
+
 /// Writes one line (the `log!` macro).
 pub fn write(text: std::fmt::Arguments<'_>) {
     let mut log = LOG.lock().unwrap_or_else(PoisonError::into_inner);
     let log = log.get_or_insert_with(|| Log {
-        file: own_folder().and_then(|d| std::fs::File::create(d.join("DriveHUD.log")).ok()),
+        file: [own_folder as fn() -> Option<PathBuf>, spare_folder].iter().find_map(|d| std::fs::File::create(d()?.join("DriveHUD.log")).ok()),
         from: Instant::now(),
         lines: 0,
     });

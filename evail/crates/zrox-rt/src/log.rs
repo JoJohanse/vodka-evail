@@ -10,9 +10,13 @@ use crate::sys::{self, File, Mutex, WidePath};
 struct Sink {
     file: Option<File>,
     t0: u64,
+    lines: u32,
 }
 
-static SINK: Mutex<Sink> = Mutex::new(Sink { file: None, t0: 0 });
+/// The most lines a log gets: something said over and over must not fill the disk.
+const MOST_LINES: u32 = 100_000;
+
+static SINK: Mutex<Sink> = Mutex::new(Sink { file: None, t0: 0, lines: 0 });
 
 /// Starts the log. With a path, lines also go to that file (created fresh).
 pub fn init(path: Option<&WidePath>) {
@@ -32,12 +36,15 @@ pub fn write(msg: &str) {
     let t = sys::now_ms().saturating_sub(s.t0);
     let mut line = String::with_capacity(msg.len() + 16);
     let _ = write!(line, "[{:>6}.{:03}] {msg}\r\n", t / 1000, t % 1000);
-    if let Some(f) = s.file.as_mut() {
-        if f.write(line.as_bytes()) {
-            f.flush();
-        } else {
-            s.file = None;
-        }
+    s.lines = s.lines.saturating_add(1);
+    if s.lines > MOST_LINES {
+        return;
+    }
+    // Not flushed to the disk itself: this runs in the game's own jobs, and that can take many
+    // milliseconds. Windows has the line now, and keeps it if the game goes down.
+    let failed = s.file.as_mut().is_some_and(|f| !f.write(line.as_bytes()));
+    if failed {
+        s.file = None;
     }
     drop(s);
     let mut dbg: Vec<u8> = Vec::with_capacity(line.len() + 8);

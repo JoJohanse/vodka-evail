@@ -525,7 +525,11 @@ enum State {
 unsafe impl Send for Look {}
 
 static LOOK: Mutex<Option<Look>> = Mutex::new(None);
+/// The buffers of looks that were lost, which a list that has not run yet may still write to.
+static LOST: Mutex<super::gpu::Kept<Look>> = Mutex::new(super::gpu::Kept::new());
 
+/// How long a lost look's buffers are kept at the least.
+const LOST_KEPT: Duration = Duration::from_secs(10);
 /// Room behind the rows of `b` for the word written when the look is done.
 const MARK: u64 = 256;
 
@@ -595,6 +599,9 @@ pub(super) fn first(host: &super::Host, list: &ID3D12GraphicsCommandList, back: 
         let size = u64::from(pitch) * u64::from(rect[3]);
         let (Some(a), Some(b)) = (readback(host, size), readback(host, size + MARK)) else { return false };
         let (said, answered, found) = slot.as_ref().map_or((now, 0, 0), |l| (l.said, l.answered, l.found));
+        if let Some(l) = slot.take().filter(|l| l.state != State::Idle) {
+            LOST.lock().unwrap_or_else(|e| e.into_inner()).keep(now, l, LOST_KEPT, 4);
+        }
         *slot = Some(Look { a, b, rect, home: h, tall: out[1], format, pitch, state: State::Idle, asked: 0, at: now, answered, found, said });
     }
     let Some(l) = slot.as_mut() else { return false };

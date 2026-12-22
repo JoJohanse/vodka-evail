@@ -298,7 +298,7 @@ impl Guide {
     fn turn(&mut self, r: &Route, left: f32, on_road: OnRoad<'_>) -> Option<Option<(Corner, bool)>> {
         let mut at = left;
         while let Some(b) = r.next_bend(at, TURN_AHEAD - (left - at)) {
-            at = b.end.min(b.middle - 5.0);
+            at = b.past(at);
             if self.is_tail(r.at(b.middle), b.total) {
                 continue;
             }
@@ -1222,6 +1222,45 @@ mod tests {
             // Through it, and through the right turn too: the left turn after them.
             let c = settled_with(&mut g, &r, r.length() - 300.0 - leg - 40.0, &on_road, &traffic).expect("the next turn");
             assert!(c.corner.degrees > 60.0 && (c.corner.at.y - 430.0).abs() < 3.0, "{leg}: {c:?}");
+        }
+    }
+
+    /// Two corners close together, the second back the other way: every look on from a bend goes on.
+    /// (Some of them were found again and again from the same place, and the game stood still.)
+    #[test]
+    fn every_look_from_a_bend_goes_on() {
+        let shape = |one: f32, back: f32, apart: f32, on: f32| {
+            let turn = |p: (f32, f32), heading: f32, long: f32| (p.0 - long * heading.to_radians().sin(), p.1 + long * heading.to_radians().cos());
+            let a = (0.0, 100.0);
+            let b = turn(a, one, apart);
+            line(&[(0.0, 0.0), a, b, turn(b, one - back, on)])
+        };
+        let (mut shapes, mut bends, mut stood) = (0, 0, Vec::new());
+        for one in (60..=140).step_by(4) {
+            for back in (40..=100).step_by(5) {
+                for apart in [5.0, 6.0, 7.0, 8.0, 9.4, 10.5] {
+                    for on in [60.0, 61.3, 62.6, 63.9] {
+                        let r = shape(one as f32, back as f32, apart, on);
+                        shapes += 1;
+                        let mut at = r.length();
+                        while let Some(b) = r.next_bend(at, 1500.0) {
+                            bends += 1;
+                            let next = b.past(at);
+                            if next >= at {
+                                stood.push((one, back, apart, on));
+                                break;
+                            }
+                            at = next;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(stood.is_empty(), "{} of {shapes} ({bends} bends), {:?}", stood.len(), &stood[..stood.len().min(5)]);
+        // The guide itself, with only the road's own way there.
+        for (one, back, apart, on) in [(112.0, 75.0, 10.5, 60.0), (108.0, 70.0, 10.5, 60.0)] {
+            let r = shape(one, back, apart, on);
+            settled(&mut Guide::default(), &r, r.length() - 5.0, &|p| Some(r.near(p, r.length() / 2.0, 1000.0).1 < 4.0));
         }
     }
 }

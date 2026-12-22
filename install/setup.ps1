@@ -32,6 +32,13 @@ function Ask-YesNo([string]$question) {
     (Read-Host "$question [y/N]").Trim() -match '^(y|yes)$'
 }
 
+# Whether `path` is a folder that is there. (Join-Path stops the script for a path on a drive that
+# is gone, such as the target of an old shortcut or a disk that was unplugged.)
+function Test-Folder([string]$path) {
+    if (-not $path) { return $false }
+    try { Test-Path -LiteralPath $path -PathType Container -ErrorAction Stop } catch { $false }
+}
+
 # Whether `file` is the vodka.exe of DriveHUD 1.x (and not vodka's own).
 function Test-OldDriveHud([string]$file) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
@@ -44,7 +51,8 @@ function Get-VodkaFolder([string]$path) {
     if (-not $path) { return $null }
     $path = $path.Trim().Trim('"').TrimEnd('\')
     if ($path -match ':$') { $path += '\' }
-    if (Test-Path -LiteralPath $path -PathType Leaf) { $path = Split-Path -LiteralPath $path }
+    if (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction SilentlyContinue) { $path = Split-Path -LiteralPath $path }
+    if (-not (Test-Folder $path)) { return $null }
     foreach ($d in $path, (Join-Path $path 'bin')) {
         if (Test-Path -LiteralPath (Join-Path $d 'vodka.exe') -PathType Leaf) { return (Get-Item -LiteralPath $d).FullName }
     }
@@ -55,7 +63,7 @@ function Get-VodkaFolder([string]$path) {
 # the user's settings folder.
 function Read-Launcher([string[]]$folders) {
     foreach ($d in $folders) {
-        if (-not $d) { continue }
+        if (-not (Test-Folder $d)) { continue }
         $file = Join-Path $d 'launcher-config.json'
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
         try { $c = [IO.File]::ReadAllText($file) | ConvertFrom-Json } catch { continue }
@@ -85,7 +93,7 @@ function Get-LauncherFolders {
     }
     foreach ($exe in $exes) {
         $d = try { Split-Path -Parent $exe } catch { $null }
-        if (-not $d) { continue }
+        if (-not (Test-Folder $d)) { continue }
         if ((Test-Path -LiteralPath (Join-Path $d 'vodka-launcher.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $d 'vodka.exe') -PathType Leaf)) { $d }
     }
 }
@@ -216,6 +224,12 @@ function Uninstall-DriveHud {
     if (Test-Path -LiteralPath $folder) {
         Get-ChildItem -LiteralPath $folder -File -Filter 'zrox_speedometer*.dll' | Remove-Item -Force
         if (-not (Get-ChildItem -LiteralPath $folder -Force)) { Remove-Item -LiteralPath $folder -Force }
+    }
+    # Where that part and the log are when the mods folder could not be written in.
+    $spare = [IO.Path]::Combine($env:LOCALAPPDATA, 'DriveHUD')
+    if (Test-Folder $spare) {
+        Get-ChildItem -LiteralPath $spare -File | Where-Object { $_.Name -like 'zrox_speedometer*.dll' -or $_.Name -eq 'DriveHUD.log' } | Remove-Item -Force
+        if (-not (Get-ChildItem -LiteralPath $spare -Force)) { Remove-Item -LiteralPath $spare -Force }
     }
     if ($files) { Say "drivehud.dll is out of $mods" }
     Remove-OldDriveHud $vodka

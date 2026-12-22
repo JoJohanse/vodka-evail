@@ -516,6 +516,10 @@ fn put(
     glass::draw(host, list, back, format, out, &painted, at.into(), how, slot).then(|| picture.buffer.clone())
 }
 
+/// One test at a time shows a gauge.
+#[cfg(test)]
+pub(crate) static ONE_GAUGE: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +560,7 @@ mod tests {
     /// what it shows once it is hidden is nothing (2026-12-19: it stood still for seconds).
     #[test]
     fn the_gauge_moves_while_the_numbers_do() {
+        let _one = held(&ONE_GAUGE);
         SPEED_OUT_H.store(2160, Ordering::Relaxed);
         let from = Instant::now();
         let (mut kmh, mut seen, mut last) = (0, Vec::new(), from);

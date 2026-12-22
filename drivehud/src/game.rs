@@ -38,9 +38,10 @@ pub use page::{MAGIC, PAGE, PAGE_SIZE};
 const WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
 const POLL: Duration = Duration::from_millis(20);
 
-/// Held while DriveHUD writes into running code with every other thread suspended. Other code of
-/// DriveHUD that patches code the same way (MinHook's `MH_EnableHook`) takes it too, so two of
-/// them never suspend each other.
+/// Held while DriveHUD writes into the game's code with every other thread suspended. (MinHook
+/// suspends threads the same way for DriveHUD's hooks: those at the start are in before the game is
+/// looked for, on this same thread, and those on the first list drawn on only when there is
+/// something to draw, which is after this.)
 pub static PATCHING: Mutex<()> = Mutex::new(());
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -157,7 +158,12 @@ fn steps() -> Result<Attached, String> {
 
     let folder = crate::log::own_folder().ok_or("DriveHUD's own folder is unknown")?.join(link::MOD_FOLDER);
     let config = link::config_text()?;
-    let m = link::load(&folder)?;
+    let m = link::load(&folder).or_else(|e| {
+        // A folder it can't write in (vodka under Program Files).
+        let spare = crate::log::spare_folder().ok_or_else(|| e.clone())?;
+        crate::log!("game: {e}; in {} then", spare.display());
+        link::load(&spare).map_err(|e2| format!("{e}; {e2}"))
+    })?;
     crate::log!("game: the mod {} loaded at {:#x} (hook entry {:#x})", m.path.display(), m.base, m.entry);
 
     // Above 4 GB when the game lies high (as vodka maps it); only an image mapped low (a port that

@@ -370,6 +370,9 @@ unsafe extern "system" {
 struct Frozen {
     threads: Vec<HANDLE>,
     missed: usize,
+    /// Their numbers, kept only so that this memory is given back after they run again: one of them
+    /// may have been stopped while it held the heap's lock, and then freeing would wait for ever.
+    _ids: Vec<u32>,
 }
 
 impl Frozen {
@@ -392,7 +395,7 @@ impl Frozen {
                 CloseHandle(snap);
             }
         }
-        // From here on no allocation: `threads` has its room already.
+        // From here on no allocation and nothing freed: `threads` has its room already.
         let mut threads = Vec::with_capacity(ids.len());
         let mut missed = 0;
         for &id in &ids {
@@ -411,7 +414,7 @@ impl Frozen {
                 }
             }
         }
-        Self { threads, missed }
+        Self { threads, missed, _ids: ids }
     }
 }
 

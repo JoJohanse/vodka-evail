@@ -3,6 +3,8 @@
 //! upload buffers that live until the card is done with them, and one command list a present.
 //! In vodka DriveHUD had vodka's `Host` for all this.
 
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -36,12 +38,18 @@ impl Gpu {
         }
     }
 
-    /// A render target view of `texture` in `slot` (read by the list as it is recorded, so a slot
-    /// can be used again for the next one).
-    pub fn rtv(&self, slot: u32, texture: &ID3D12Resource) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    /// A render target view of `texture`, its texels as `format`, in `slot` (read by the list as it
+    /// is recorded, so a slot can be used again for the next one).
+    pub fn rtv(&self, slot: u32, texture: &ID3D12Resource, format: DXGI_FORMAT) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.rtv_start + (slot % RTVS) as usize * self.rtv_step };
-        // SAFETY: a slot of our heap and a live texture; its own format.
-        unsafe { self.device.CreateRenderTargetView(texture, None, at) };
+        // The format is said, not left to the texture: one without a type of its own has none to give.
+        let desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_RTV::default() },
+        };
+        // SAFETY: a slot of our heap and a live texture that can be seen as `format`.
+        unsafe { self.device.CreateRenderTargetView(texture, Some(&desc), at) };
         let _ = &self.rtvs;
         at
     }
@@ -70,6 +78,37 @@ impl Gpu {
         // SAFETY: an upload buffer, mapped whole; it stays mapped until released.
         unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
         Some((buffer, data.cast()))
+    }
+}
+
+/// What lists of the port's own may still name. When those have run is not known, so each thing is
+/// kept a while, and the newest of them whatever their age: after a long halt (shaders compiling, a
+/// disk waking up) a list recorded before it may not have run yet.
+pub struct Kept<T>(Vec<(Instant, T)>);
+
+impl<T> Kept<T> {
+    pub const fn new() -> Kept<T> {
+        Kept(Vec::new())
+    }
+
+    /// Keeps `thing`, and lets go of what is older than `time` but for the `newest` ones.
+    pub fn keep(&mut self, now: Instant, thing: T, time: Duration, newest: usize) {
+        self.0.push((now, thing));
+        let mut older = self.0.len().saturating_sub(newest);
+        self.0.retain(|(at, _)| {
+            let stays = older == 0 || now.saturating_duration_since(*at) < time;
+            older = older.saturating_sub(1);
+            stays
+        });
+    }
+
+    /// The thing kept last, and when.
+    pub fn last(&mut self) -> Option<&mut (Instant, T)> {
+        self.0.last_mut()
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = Vec::new();
     }
 }
 
@@ -186,16 +225,20 @@ impl Lists {
     }
 
     fn wait_for(&self, value: u64, ms: u32) -> bool {
+        let until = Instant::now() + Duration::from_millis(u64::from(ms));
         // SAFETY: our fence and event.
         unsafe {
-            if self.fence.GetCompletedValue() >= value {
-                return true;
+            // The event may still be set by an earlier wait that ran out of time: only the fence says
+            // that the card is done.
+            while self.fence.GetCompletedValue() < value {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() || self.fence.SetEventOnCompletion(value, self.event).is_err() {
+                    return false;
+                }
+                WaitForSingleObject(self.event, (left.as_millis() as u32).max(1));
             }
-            if self.fence.SetEventOnCompletion(value, self.event).is_err() {
-                return false;
-            }
-            WaitForSingleObject(self.event, ms).0 == 0
         }
+        true
     }
 
     fn release_done(&mut self) {
@@ -212,5 +255,51 @@ impl Drop for Lists {
         unsafe {
             let _ = CloseHandle(self.event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_are_kept_through_a_halt() {
+        let from = Instant::now();
+        let at = |ms: u64| from + Duration::from_millis(ms);
+        let time = Duration::from_secs(2);
+        let mut kept = Kept::new();
+        for i in 0..10u64 {
+            kept.keep(at(10 * i), i, time, 4);
+        }
+        assert_eq!(kept.0.len(), 10, "all of them within the time");
+        // Five seconds later the next one: the last three before the halt are there still.
+        kept.keep(at(5000), 10, time, 4);
+        assert_eq!(kept.0.iter().map(|(_, i)| *i).collect::<Vec<_>>(), [7, 8, 9, 10]);
+        kept.clear();
+        assert!(kept.last().is_none());
+    }
+
+    /// A wait that ran out of time leaves its event to be set later: the next wait is for its own
+    /// value all the same.
+    #[test]
+    fn a_late_event_ends_no_other_wait() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        // SAFETY: a device and a queue of our own on WARP.
+        let (device, queue) = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
+            (device, queue)
+        };
+        let lists = Lists::new(&device, queue, 2).expect("lists");
+        assert!(!lists.wait_for(1, 20), "not reached");
+        // SAFETY: our fence.
+        unsafe { lists.fence.Signal(1) }.expect("signalled");
+        assert!(!lists.wait_for(2, 20), "the event of the first wait is not the second's");
+        assert!(lists.wait_for(1, 0));
     }
 }

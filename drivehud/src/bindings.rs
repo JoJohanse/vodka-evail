@@ -2,7 +2,11 @@
 //! `resolve_bindings_path` in vodka v0.8.1): which of the game's controls a key is, so the menu can
 //! ask before a row takes a key the game has, and the key panel shows the game's own headlight key.
 //!
+//! larp and larp-more-better keep them otherwise: see [`larp`].
+//!
 //! The control names, labels and defaults are vodka's (`mnk.rs`'s `CONTROLS`, GPL-3.0-or-later).
+
+mod larp;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -48,8 +52,11 @@ const CONTROLS: &[Control] = &[
     c("Handbrake", &[], "Driving Handbrake (A)", "Space"),
     c("AircraftYawLeft", &["aircraft_yaw_left", "YawLeft"], "Aircraft Yaw Left (X)", "Q"),
     c("AircraftYawRight", &["aircraft_yaw_right", "YawRight"], "Aircraft Yaw Right (B)", "E"),
-    c("AircraftPitchForward", &[], "Aircraft Pitch Forward", "Shift"),
-    c("AircraftPitchBack", &[], "Aircraft Pitch Back", "Ctrl"),
+    c("AircraftPitchForward", &["AircraftPitchDown"], "Aircraft Pitch Forward", "Shift"),
+    c("AircraftPitchBack", &["AircraftPitchUp"], "Aircraft Pitch Back", "Ctrl"),
+    c("AircraftRollLeft", &[], "Aircraft Roll Left", "none"),
+    c("AircraftRollRight", &[], "Aircraft Roll Right", "none"),
+    c("AircraftFire", &[], "Aircraft Fire Override", "none"),
     c("AircraftGear", &["aircraft_gear", "LandingGear"], "Aircraft Landing Gear (LS)", "G"),
     c("Headlights", &["headlights"], "Vehicle Headlights (Native)", "H"),
     c("QuickThrow", &["quick_throw"], "Quick Throw / Detonate", "G"),
@@ -144,6 +151,12 @@ fn resolve(env: Option<PathBuf>, exe_dir: Option<&Path>, local: Option<&Path>, i
     candidates.into_iter().find(|p| is_file(p))
 }
 
+/// The keys of a line: names split at commas, `none` none.
+fn key_list(text: &str) -> Vec<String> {
+    let named = |k: &&str| !k.is_empty() && !k.eq_ignore_ascii_case("none") && !k.eq_ignore_ascii_case("unbound");
+    text.split(',').map(str::trim).filter(named).map(str::to_owned).collect()
+}
+
 /// The file's controls: each control's keys (as written: names split at commas, `none` none).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bindings {
@@ -177,13 +190,7 @@ impl Bindings {
             .enumerate()
             .map(|(i, c)| {
                 let text = written.iter().find(|(j, _)| *j == i).map_or(c.default, |(_, v)| v.as_str());
-                let names = text
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("none") && !k.eq_ignore_ascii_case("unbound"))
-                    .map(str::to_owned)
-                    .collect();
-                (i, names)
+                (i, key_list(text))
             })
             .collect();
         Bindings { enabled, keys }
@@ -219,27 +226,38 @@ impl Bindings {
     }
 }
 
-/// The file as it stands, read again when it changed (F10 can change it while the game runs),
-/// at most once a second.
+/// The keys as they stand, read again when a file of theirs changed (F10 can change it while the
+/// game runs), at most once a second.
 pub fn now() -> Bindings {
-    static KEPT: Mutex<Option<(Instant, Option<(PathBuf, std::time::SystemTime)>, Bindings)>> = Mutex::new(None);
+    type Files = Vec<(PathBuf, std::time::SystemTime)>;
+    static KEPT: Mutex<Option<(Instant, Files, Bindings)>> = Mutex::new(None);
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((at, _, b)) = kept.as_ref()
         && at.elapsed() < Duration::from_secs(1)
     {
         return b.clone();
     }
-    let file = path().and_then(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (p, t)));
-    if let Some((_, was, b)) = kept.as_ref()
-        && *was == file
+    let larp = larp::files();
+    let is_larp = larp.is_some();
+    let files: Files = larp
+        .unwrap_or_else(|| path().into_iter().collect())
+        .into_iter()
+        .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (p, t)))
+        .collect();
+    if let Some((at, was, b)) = kept.as_mut()
+        && *was == files
     {
-        let b = b.clone();
-        *kept = Some((Instant::now(), file, b.clone()));
-        return b;
+        *at = Instant::now();
+        return b.clone();
     }
-    // No file: vodka makes one with its defaults at the start.
-    let b = file.as_ref().and_then(|(p, _)| std::fs::read_to_string(p).ok()).map_or_else(|| Bindings::parse(""), |t| Bindings::parse(&t));
-    *kept = Some((Instant::now(), file, b.clone()));
+    let texts: Vec<(PathBuf, String)> = files.iter().filter_map(|(p, _)| std::fs::read_to_string(p).ok().map(|t| (p.clone(), t))).collect();
+    let b = if is_larp {
+        larp::read(&texts)
+    } else {
+        // No file: vodka makes one with its defaults at the start.
+        Bindings::parse(texts.first().map_or("", |(_, t)| t.trim_start_matches('\u{FEFF}')))
+    };
+    *kept = Some((Instant::now(), files, b.clone()));
     b
 }
 

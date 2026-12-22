@@ -322,10 +322,28 @@ fn typed(vk: u8) -> Option<char> {
     if c == 0 || c & 0x8000_0000 != 0 {
         return None;
     }
-    char::from_u32(c).filter(|c| !c.is_control() && !c.is_whitespace()).map(|c| c.to_uppercase().next().unwrap_or(c))
+    char::from_u32(c).filter(|c| !c.is_control() && !c.is_whitespace()).map(capital)
 }
 
-/// A key's name, for the file and the key cap.
+/// The capital of `c`, or `c` where that is more than one letter (the German ß would be S here,
+/// and its row on the S key after a restart).
+fn capital(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) => u,
+        _ => c,
+    }
+}
+
+/// A key's name as the key file can hold it: its number where the name would be read back as
+/// another key, or as no key at all (`#` begins a comment there, `=` ends the name).
+fn file_name(vk: u8) -> String {
+    let name = key_name(vk);
+    let read_back = !name.starts_with('#') && !name.contains('=') && parse_key(&name) == Some(vk);
+    if read_back { name } else { format!("0x{vk:02X}") }
+}
+
+/// A key's name, for the key cap (and the file, see [`file_name`]).
 fn key_name(vk: u8) -> String {
     match vk {
         b'0'..=b'9' | b'A'..=b'Z' => char::from(vk).to_string(),
@@ -344,8 +362,9 @@ fn parse_key(name: &str) -> Option<u8> {
     if let Some(hex) = upper.strip_prefix("0X") {
         return u8::from_str_radix(hex, 16).ok().filter(|v| *v > 0 && *v < 255);
     }
-    let mut chars = upper.chars();
+    let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
+        let c = capital(c);
         if c.is_ascii_alphanumeric() {
             return Some(c as u8);
         }
@@ -369,9 +388,45 @@ const FILE_HEAD: &str = "\
 #   KEY = Page > Row   (the speedometer's menu: KEY = Row)
 ";
 
+/// The key file's text, however an editor saved it: with or without a byte order mark, as UTF-8 or
+/// UTF-16, or in the old Windows letters (where an Ø is one byte; read as UTF-8 the whole file was
+/// lost, and the next change wrote an empty one over it).
+fn file_text(bytes: &[u8]) -> String {
+    if let Some(wide) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = wide.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(t) => t.to_owned(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+/// Writes `text` to `file` so that a crash in the middle leaves the old one: to a new file beside
+/// it first, which then takes its place.
+fn write_whole(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let new = file.with_extension("ini.new");
+    let done = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, file));
+    if done.is_ok() {
+        return done;
+    }
+    // Held by another program for a moment, or no new files allowed there: straight into it.
+    let _ = std::fs::remove_file(&new);
+    std::fs::write(file, text)
+}
+
 /// Reads the bindings: key, then the menu path (labels split by `>`).
 fn load_keys(file: &PathBuf) -> Vec<(u8, String)> {
-    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let text = match std::fs::read(file) {
+        Ok(bytes) => file_text(&bytes),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::log!("host: {} not read: {e}", file.display());
+            }
+            return Vec::new();
+        }
+    };
     let mut out: Vec<(u8, String)> = Vec::new();
     // The menu key first, so that no row takes it.
     for (i, line) in text.lines().enumerate() {
@@ -404,11 +459,11 @@ fn load_keys(file: &PathBuf) -> Vec<(u8, String)> {
 fn save_keys(keys: &[(u8, String)]) -> bool {
     let Some(file) = KEYS_FILE.get() else { return false };
     let mut text = FILE_HEAD.to_owned();
-    text.push_str(&format!("{MENU_KEY_LINE} = {}\n", key_name(menu_vk())));
+    text.push_str(&format!("{MENU_KEY_LINE} = {}\n", file_name(menu_vk())));
     for (vk, path) in keys {
-        text.push_str(&format!("{} = {}\n", key_name(*vk), path.replace(SEP, " > ")));
+        text.push_str(&format!("{} = {}\n", file_name(*vk), path.replace(SEP, " > ")));
     }
-    match std::fs::write(file, text) {
+    match write_whole(file, &text) {
         Ok(()) => true,
         Err(e) => {
             crate::log!("host: {} not written: {e}", file.display());
@@ -428,6 +483,8 @@ struct State {
     view: View,
     /// Keys (and pad buttons as keys) held at the last poll.
     held: Vec<u8>,
+    /// The game's window had the keyboard at the last poll.
+    focused: bool,
     repeat: Option<(u8, Instant)>,
     /// Asking for a key for this row: its path and label.
     binding: Option<(String, String)>,
@@ -514,7 +571,8 @@ pub fn poll() {
         return;
     }
     crate::input::hook_sdl();
-    let keys = crate::input::keys();
+    let focused = crate::input::focused();
+    let keys = if focused { crate::input::keys() } else { Vec::new() };
     let (pad_buttons, left_y) = crate::input::pad();
     let now = Instant::now();
     let menu = menu_vk();
@@ -553,7 +611,10 @@ pub fn poll() {
     }
     held.sort_unstable();
     held.dedup();
-    let pressed: Vec<u8> = held.iter().copied().filter(|vk| !s.held.contains(vk)).collect();
+    // What is held as the window gets the keyboard back was pressed in another one.
+    let back = focused && !s.focused;
+    s.focused = focused;
+    let pressed: Vec<u8> = held.iter().copied().filter(|vk| !s.held.contains(vk) && !(back && keys.contains(vk))).collect();
     s.held = held.clone();
     s.left_held = keys.contains(&0x25) || pad_buttons & DPAD_LEFT != 0;
     let shift = held.iter().any(|vk| matches!(vk, 0x10 | 0xA0 | 0xA1));
@@ -606,8 +667,10 @@ pub fn poll() {
             s.repeat = None;
             s.binding = None;
         }
-        // The rows' keys.
-        let fired: Vec<(u8, String)> = s.keys.iter().filter(|(k, _)| alive && pressed.contains(k)).cloned().collect();
+        // The rows' keys; not with Alt or the Windows key, which make them Windows' or the graphics
+        // driver's (Win + 1 is the first program of the taskbar).
+        let windows = held.iter().any(|vk| matches!(vk, 0x5B | 0x5C));
+        let fired: Vec<(u8, String)> = s.keys.iter().filter(|(k, _)| alive && !alt && !windows && pressed.contains(k)).cloned().collect();
         for (vk, path) in fired {
             crate::log!("host: {} runs {}", key_name(vk), path.replace(SEP, " > "));
             s.pending.push_back(path);
@@ -1158,6 +1221,42 @@ mod tests {
         assert!(!chord_pressed(RIGHT_STICK | DOWN, RIGHT_STICK | DOWN), "held: once");
         assert!(!chord_pressed(0, DOWN));
         assert!(!chord_pressed(0, RIGHT_STICK | UP));
+    }
+
+    /// Every key comes back from the file as itself, on the keyboard this runs with.
+    #[test]
+    fn the_file_gives_every_key_back() {
+        for vk in 1..=254u8 {
+            let name = file_name(vk);
+            assert_eq!(parse_key(&name), Some(vk), "{name}");
+            let line = format!("{name} = Vehicle > Trunk");
+            assert!(!line.starts_with('#') && line.split_once('=').is_some_and(|(k, _)| parse_key(k) == Some(vk)), "{line}");
+        }
+        assert_eq!((capital('ß'), capital('ø'), capital('#')), ('ß', 'Ø', '#'));
+    }
+
+    #[test]
+    fn the_key_file_reads_however_it_was_saved() {
+        let text = "Menu key = F6\nØ = Route in HUD\n";
+        let wide: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let marked: Vec<u8> = [0xEF, 0xBB, 0xBF].into_iter().chain(text.bytes()).collect();
+        let old: Vec<u8> = text.chars().map(|c| c as u8).collect();
+        for bytes in [text.as_bytes(), &wide, &marked, &old] {
+            assert_eq!(file_text(bytes), text);
+        }
+    }
+
+    #[test]
+    fn the_key_file_is_written_whole() {
+        let dir = std::env::temp_dir().join(format!("drivehud-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("evail-keys.ini");
+        for text in ["one\n", "another\n"] {
+            write_whole(&file, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing left beside it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
